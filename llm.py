@@ -12,6 +12,63 @@ PLAIN_TEXT_RULES = (
     "Use simple '-' bullets when listing items."
 )
 
+DEFAULT_TIER_MODELS = {
+    "fast": "gemini-3.5-flash-lite",
+    "balanced": "gemini-3.5-flash",
+    "smart": "gemini-3.6-flash",
+}
+
+_SMART_KEYWORDS = (
+    "code", "optimize", "refactor", "debug", "bug", "fix", "patch",
+    "self-update", "source file", "function", "script", "python",
+    "make triage", "change your", "update your", "add a /", "add command",
+)
+_BALANCED_KEYWORDS = (
+    "summarize", "summary", "compare", "research", "analyze", "analyse",
+    "explain", "draft", "plan", "places", "clinics", "restaurants",
+)
+
+
+def classify_task_tier(
+    user_message: str,
+    tool_history: str = "",
+    has_media: bool = False,
+    explicit_tier: str | None = None,
+) -> str:
+    if explicit_tier in ("fast", "balanced", "smart"):
+        return explicit_tier
+    haystack = f"{user_message}\n{tool_history}".lower()
+    if (
+        "tool read_source_file" in haystack
+        or "tool list_source_files" in haystack
+        or any(k in user_message.lower() for k in _SMART_KEYWORDS)
+    ):
+        return "smart"
+    if has_media or any(k in user_message.lower() for k in _BALANCED_KEYWORDS):
+        return "balanced"
+    if tool_history and len(tool_history) > 1200:
+        return "balanced"
+    return "fast"
+
+
+def _endpoint_for_model(base_endpoint: str, model_name: str) -> str:
+    if "/models/" in base_endpoint and ":generateContent" in base_endpoint:
+        return re.sub(
+            r"/models/[^/:]+:generateContent",
+            f"/models/{model_name}:generateContent",
+            base_endpoint,
+        )
+    return base_endpoint
+
+
+def resolve_endpoint_for_tier(env: dict[str, str], tier: str) -> tuple[str, str]:
+    base_ep = env.get("LLM_ENDPOINT", "").strip()
+    env_key = f"LLM_MODEL_{tier.upper()}"
+    model = env.get(env_key, "").strip() or DEFAULT_TIER_MODELS.get(
+        tier, DEFAULT_TIER_MODELS["fast"]
+    )
+    return _endpoint_for_model(base_ep, model), model
+
 
 def strip_markdown(text: str) -> str:
     cleaned = re.sub(r"^\s*#{1,6}\s+", "", text, flags=re.MULTILINE)
@@ -20,18 +77,54 @@ def strip_markdown(text: str) -> str:
     return cleaned.strip()
 
 
+def _call_endpoint(
+    url: str,
+    payload: bytes,
+    timeout: int = 35,
+    retries: int = 2,
+) -> tuple[str | None, str]:
+    retry_codes = {429, 500, 502, 503, 504}
+    backoffs = (2, 4, 8)
+    last_err = ""
+
+    for attempt in range(retries + 1):
+        req = urllib.request.Request(
+            url,
+            data=payload,
+            headers={"Content-Type": "application/json"},
+            method="POST",
+        )
+        try:
+            with urllib.request.urlopen(req, timeout=timeout) as resp:
+                data = json.loads(resp.read().decode("utf-8"))
+            candidates = data.get("candidates") or []
+            parts = candidates[0]["content"]["parts"]
+            text = "\n".join(p.get("text", "") for p in parts).strip()
+            return (text or "[LLM returned empty response]"), ""
+        except urllib.error.HTTPError as exc:
+            last_err = f"HTTP Error {exc.code}: {exc.reason}"
+            if exc.code not in retry_codes or attempt >= retries:
+                break
+        except Exception as exc:
+            last_err = str(exc)
+            if attempt >= retries:
+                break
+        time.sleep(backoffs[min(attempt, len(backoffs) - 1)])
+
+    return None, last_err
+
+
 def call_llm(
     env: dict[str, str],
     prompt: str,
     media_parts: list[dict] | None = None,
+    tier: str = "fast",
 ) -> str:
     api_key = env.get("LLM_API_KEY", "").strip()
-    endpoint = env.get("LLM_ENDPOINT", "").strip()
-    if not api_key or not endpoint:
+    base_endpoint = env.get("LLM_ENDPOINT", "").strip()
+    if not api_key or not base_endpoint:
         return "LLM not configured."
 
-    sep = "&" if "?" in endpoint else "?"
-    url = f"{endpoint}{sep}key={api_key}"
     parts: list[dict] = [{"text": prompt}]
     for mp in media_parts or []:
         mime = str(mp.get("mime_type") or "").strip()
@@ -40,36 +133,27 @@ def call_llm(
             parts.append({"inlineData": {"mimeType": mime, "data": data_b64}})
     payload = json.dumps({"contents": [{"parts": parts}]}).encode("utf-8")
 
-    retry_codes = {429, 500, 502, 503, 504}
-    backoffs = (2, 4, 8)
-    last_err = ""
+    selected_ep, selected_model = resolve_endpoint_for_tier(env, tier)
+    sep = "&" if "?" in selected_ep else "?"
+    log.info("llm tier=%s model=%s", tier, selected_model)
+    text, err = _call_endpoint(
+        f"{selected_ep}{sep}key={api_key}",
+        payload,
+        timeout=45 if tier == "smart" else 30,
+        retries=1 if selected_ep != base_endpoint else 3,
+    )
+    if text is not None:
+        return text
 
-    for attempt in range(len(backoffs) + 1):
-        req = urllib.request.Request(
-            url,
-            data=payload,
-            headers={"Content-Type": "application/json"},
-            method="POST",
-        )
-        try:
-            with urllib.request.urlopen(req, timeout=30) as resp:
-                data = json.loads(resp.read().decode("utf-8"))
-            candidates = data.get("candidates") or []
-            parts = candidates[0]["content"]["parts"]
-            text = "\n".join(p.get("text", "") for p in parts).strip()
-            return text or "[LLM returned empty response]"
-        except urllib.error.HTTPError as exc:
-            last_err = f"HTTP Error {exc.code}: {exc.reason}"
-            if exc.code not in retry_codes or attempt == len(backoffs):
-                break
-        except Exception as exc:
-            last_err = str(exc)
-            if attempt == len(backoffs):
-                break
+    if selected_ep != base_endpoint:
+        log.warning("llm fallback tier=%s model=%s -> default endpoint (%s)", tier, selected_model, err)
+        sep_fb = "&" if "?" in base_endpoint else "?"
+        fb_text, fb_err = _call_endpoint(f"{base_endpoint}{sep_fb}key={api_key}", payload, timeout=30, retries=2)
+        if fb_text is not None:
+            return fb_text
+        err = fb_err
 
-        time.sleep(backoffs[attempt])
-
-    return f"[LLM error: {last_err}]"
+    return f"[LLM error: {err}]"
 
 
 def _parse_json_object(raw: str) -> dict | None:
@@ -204,11 +288,16 @@ Rules:
 
 User message: {user_message}"""
 
-    raw = call_llm(env, prompt, media_parts=media_parts)
+    tier = classify_task_tier(
+        user_message,
+        tool_history=tool_history,
+        has_media=bool(media_parts),
+    )
+    raw = call_llm(env, prompt, media_parts=media_parts, tier=tier)
     parsed = _parse_json_object(raw)
     if parsed and parsed.get("tool"):
         return parsed
-    log.warning("plan_tool_call json parse failed raw=%r", (raw or "")[:200])
+    log.warning("plan_tool_call json parse failed tier=%s raw=%r", tier, (raw or "")[:200])
     return {
         "tool": "answer",
         "text": strip_markdown(
@@ -216,6 +305,7 @@ User message: {user_message}"""
                 env,
                 f"You are a helpful personal assistant on Telegram. Answer the user naturally and never repeat their message verbatim.\n{PLAIN_TEXT_RULES}\n\nUser message: {user_message}",
                 media_parts=media_parts,
+                tier=tier,
             )
         ),
     }
