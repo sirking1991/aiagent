@@ -11,6 +11,7 @@ from reminders import (
     advance_after_due_sent,
     fetch_due_reminders,
     format_due_notification,
+    get_tz,
     mark_lead_sent,
 )
 from telegram_client import (
@@ -18,7 +19,9 @@ from telegram_client import (
     poll_telegram_commands_sync,
     send_telegram,
 )
-from triage_gmail import run_triage_all
+from triage_gmail import CLIENT_DIGEST_KEY, run_triage_all
+
+DIGEST_HOURS_MANILA = (8, 18)
 
 
 async def telegram_loop(env: dict[str, str], conn) -> None:
@@ -60,20 +63,35 @@ async def reminder_loop(env: dict[str, str], conn) -> None:
 
 
 def _maybe_send_digest(env: dict[str, str], conn) -> None:
-    raw_hour = env.get("DIGEST_HOUR", "").strip()
-    if not raw_hour:
+    import json
+
+    tz = get_tz("Asia/Manila")
+    now = datetime.datetime.now(tz)
+    if now.hour not in DIGEST_HOURS_MANILA:
         return
+    slot = now.strftime("%Y-%m-%d-%H")
+    if get_state(conn, "last_client_digest_slot") == slot:
+        return
+
+    raw = get_state(conn, CLIENT_DIGEST_KEY)
     try:
-        target_hour = int(raw_hour)
-    except ValueError:
+        queued = json.loads(raw) if raw else []
+        if not isinstance(queued, list):
+            queued = []
+    except Exception:
+        queued = []
+
+    set_state(conn, "last_client_digest_slot", slot)
+    if not queued:
         return
-    now = datetime.datetime.now()
-    today = now.strftime("%Y-%m-%d")
-    if now.hour == target_hour and get_state(conn, "last_digest_date") != today:
-        summary = summarize_unread_sync(env, limit=10)
-        send_telegram(env, f"Morning digest ({today}):\n{summary}")
-        set_state(conn, "last_digest_date", today)
-        log.info("morning digest sent date=%s", today)
+
+    set_state(conn, CLIENT_DIGEST_KEY, "[]")
+    label = "Morning" if now.hour == 8 else "Evening"
+    header = f"{label} client email digest ({now.strftime('%Y-%m-%d %I:%M %p')} Asia/Manila):"
+    body = format_triage_alerts(queued, conn=conn)
+    body = body.replace("New priority email(s):", header, 1)
+    send_telegram(env, body)
+    log.info("client digest sent slot=%s count=%s", slot, len(queued))
 
 
 async def agent_loop() -> None:

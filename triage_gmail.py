@@ -14,9 +14,24 @@ from gmail_client import (
     resolve_account,
 )
 
-DRAFT_CATEGORIES = {"urgent", "client"}
-ALERT_CATEGORIES = {"urgent", "client"}
+DRAFT_CATEGORIES: set[str] = set()
+ALERT_CATEGORIES = {"urgent"}
 VALID_CATEGORIES = {"urgent", "client", "billing", "newsletter", "promo", "spam"}
+CLIENT_DIGEST_KEY = "client_digest_queue"
+
+
+def _enqueue_client_digest(conn: sqlite3.Connection, item: dict) -> None:
+    from db import get_state, set_state
+
+    raw = get_state(conn, CLIENT_DIGEST_KEY)
+    try:
+        queue = json.loads(raw) if raw else []
+        if not isinstance(queue, list):
+            queue = []
+    except Exception:
+        queue = []
+    queue.append(item)
+    set_state(conn, CLIENT_DIGEST_KEY, json.dumps(queue[-50:], ensure_ascii=False))
 
 
 def run_triage(
@@ -33,7 +48,7 @@ def run_triage(
     cache: dict[str, str] = {}
     triaged_id = ensure_label(token, "AI_TRIAGED", cache)
 
-    q = urllib.parse.quote("is:unread -label:AI_TRIAGED")
+    q = urllib.parse.quote("is:unread newer_than:1d -label:AI_TRIAGED")
     msgs = gmail_req(
         "GET", f"/messages?q={q}&maxResults={limit}", token
     ).get("messages", [])
@@ -69,8 +84,13 @@ def run_triage(
         raw_llm = call_llm_fn(
             env,
             (
-                'Return JSON only: {"category":"urgent|client|billing|newsletter|promo|spam",'
-                '"draft_reply":"short plain-text reply or empty"}\n'
+                'Return JSON only: {"category":"urgent|client|billing|newsletter|promo|spam"}\n'
+                "Classification rules:\n"
+                "- urgent: ONLY real time-sensitive human requests, account-security breaches/locks, payment failures, or hard deadlines.\n"
+                "- client: genuine business/client/personal emails worth reading later (NOT automated blasts).\n"
+                "- newsletter/promo: ALWAYS classify job alerts (SEEK, LinkedIn, Indeed), social media notifications (Instagram, Facebook, X), marketing, digests, and automated FYI notices here (NEVER urgent or client).\n"
+                "- billing: routine receipts, invoices, statements with no failure.\n"
+                "- spam: unsolicited junk.\n"
                 f"Account: {alias}\nFrom: {sender}\nSubject: {subject}\nSnippet: {snippet}"
             ),
         )
@@ -133,6 +153,18 @@ def run_triage(
                     "subject": subject,
                     "drafted": drafted,
                 }
+            )
+        elif cat == "client":
+            _enqueue_client_digest(
+                conn,
+                {
+                    "account": alias,
+                    "id": mid,
+                    "category": cat,
+                    "from": sender,
+                    "subject": subject,
+                    "drafted": False,
+                },
             )
 
     return stats
