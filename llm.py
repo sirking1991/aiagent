@@ -152,6 +152,9 @@ Reminders:
 - {{"tool": "list_reminders"}}
 - {{"tool": "cancel_reminder", "reminder_id": 1}}
 
+Local research (Google Places):
+- {{"tool": "search_places", "query": "<business/place query with location, e.g. dental clinics in Bataan, Philippines>", "limit": 5}}
+
 Final reply:
 - {{"tool": "answer", "text": "<final plain text reply>"}}
 
@@ -162,6 +165,7 @@ Rules:
 - If the user asks an unrelated question while a clarification task is open, answer it normally without cancelling the open task, and briefly remind them you are still waiting on the missing info.
 - For birthday/gift/occasion reminders where preparation makes sense (e.g. sending flowers), default to lead_days=2 and recurrence="yearly" unless the user specifies otherwise. Mention both the lead-time date and the main date in your final reply.
 - When no time is given for a date reminder, default to 09:00 in the user's timezone.
+- For local businesses, clinics, restaurants, shops, services, addresses, phone numbers, ratings, or places near a location, ALWAYS call search_places first instead of answering from memory. Include the verified names, addresses, phone numbers, and ratings in your reply.
 - Prefer exact label names from the live Gmail labels list above (e.g. label:AI/newsletter) rather than guessing subject:<name>.
 - For deleting/trashing emails, always use preview_trash (the system enforces confirmation in Python).
 - For delete_person / delete_fact, call the tool directly (Python enforces a confirmation prompt automatically).

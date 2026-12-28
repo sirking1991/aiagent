@@ -41,6 +41,7 @@ from reminders import (
     parse_utc_iso,
 )
 from triage_gmail import run_triage
+from tools.research import search_places_sync
 
 
 def send_telegram(env: dict[str, str], text: str) -> None:
@@ -407,6 +408,17 @@ def _handle_with_tools(
             rid = int(plan.get("reminder_id") or 0)
             ok = cancel_reminder(conn, chat_id, rid)
             history_parts.append(f"Tool cancel_reminder(reminder_id={rid}) ok={ok}")
+            continue
+
+        # --- Local research (Google Places) ---
+        if tool == "search_places":
+            q = str(plan.get("query") or body).strip()
+            limit = int(plan.get("limit") or 5)
+            try:
+                res = search_places_sync(env, q, limit=min(max(limit, 1), 10))
+            except Exception as exc:
+                res = f"search_places failed: {exc}"
+            history_parts.append(f"Tool search_places(query={q!r}) result:\n{res}")
             continue
 
         return strip_markdown(str(plan.get("text") or f"Unknown action: {tool}"))
