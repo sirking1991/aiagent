@@ -95,7 +95,7 @@ async def agent_loop() -> None:
                 priority_alerts = stats.get("alerts") or []
                 if priority_alerts:
                     await asyncio.to_thread(
-                        send_telegram, env, format_triage_alerts(priority_alerts)
+                        send_telegram, env, format_triage_alerts(priority_alerts, conn=conn)
                     )
                 if alerts:
                     await asyncio.to_thread(

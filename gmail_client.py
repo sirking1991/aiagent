@@ -19,6 +19,48 @@ _LOCKS_GUARD = threading.Lock()
 _TOKEN_LOCKS: dict[str, threading.Lock] = {}
 LABELS_CACHE_KEY = "gmail_labels_cache"
 LABELS_CACHE_TTL_SEC = 600
+LAST_EMAIL_LIST_KEY = "last_email_list"
+
+
+def save_last_email_list(conn: sqlite3.Connection, items: list[dict]) -> None:
+    set_state(conn, LAST_EMAIL_LIST_KEY, json.dumps(items, ensure_ascii=False))
+
+
+def get_last_email_list(conn: sqlite3.Connection) -> list[dict]:
+    raw = get_state(conn, LAST_EMAIL_LIST_KEY)
+    if not raw:
+        return []
+    try:
+        parsed = json.loads(raw)
+        return parsed if isinstance(parsed, list) else []
+    except Exception:
+        return []
+
+
+def parse_selection_indices(spec: str, max_n: int) -> list[int]:
+    if max_n <= 0 or not spec:
+        return []
+    normalized = spec.lower()
+    normalized = re.sub(r"#", "", normalized)
+    normalized = re.sub(r"\b(?:and|&)\b", ",", normalized)
+    normalized = re.sub(r"\bto\b", "-", normalized)
+    picked: set[int] = set()
+    for part in re.split(r"[,;\s]+", normalized.strip()):
+        if not part:
+            continue
+        m = re.fullmatch(r"(\d+)-(\d+)", part)
+        if m:
+            start, end = int(m.group(1)), int(m.group(2))
+            if start > end:
+                start, end = end, start
+            for n in range(start, end + 1):
+                if 1 <= n <= max_n:
+                    picked.add(n)
+        elif re.fullmatch(r"\d+", part):
+            n = int(part)
+            if 1 <= n <= max_n:
+                picked.add(n)
+    return sorted(picked)
 
 
 def _get_lock(token_path: Path) -> threading.Lock:
@@ -240,11 +282,14 @@ def search_messages_raw(
     query: str,
     limit: int = 8,
     account: str | None = None,
+    conn: sqlite3.Connection | None = None,
 ) -> str:
     limit = max(1, min(int(limit), 10))
     targets = _target_accounts(env, account)
     q = urllib.parse.quote(query)
     all_lines: list[str] = []
+    saved_items: list[dict] = []
+    idx = 0
 
     for alias, tpath in targets:
         try:
@@ -262,14 +307,29 @@ def search_messages_raw(
                     h["name"]: h["value"]
                     for h in (full.get("payload") or {}).get("headers", [])
                 }
+                idx += 1
+                sender = hdrs.get("From", "?")
+                subject = hdrs.get("Subject", "(no subject)")
                 snippet = (full.get("snippet") or "")[:300]
                 prefix = f"[{alias}] " if len(targets) > 1 or alias != "default" else ""
+                saved_items.append(
+                    {
+                        "n": idx,
+                        "account": alias,
+                        "id": mid,
+                        "from": sender,
+                        "subject": subject,
+                    }
+                )
                 all_lines.append(
-                    f"- {prefix}id={mid} | [{hdrs.get('Date', '?')}] From: {hdrs.get('From', '?')} | "
-                    f"Subject: {hdrs.get('Subject', '(no subject)')} | Snippet: {snippet}"
+                    f"{idx}. {prefix}id={mid} | [{hdrs.get('Date', '?')}] From: {sender} | "
+                    f"Subject: {subject} | Snippet: {snippet}"
                 )
         except Exception as exc:
             all_lines.append(f"- [{alias}] Search failed: {exc}")
+
+    if conn is not None and saved_items:
+        save_last_email_list(conn, saved_items)
 
     if not all_lines:
         return f"No emails matched query: {query}"
@@ -299,12 +359,17 @@ def read_email_raw(
 
 
 def summarize_unread_sync(
-    env: dict[str, str], limit: int = 10, account: str | None = None
+    env: dict[str, str],
+    limit: int = 10,
+    account: str | None = None,
+    conn: sqlite3.Connection | None = None,
 ) -> str:
     limit = max(1, min(int(limit), 10))
     targets = _target_accounts(env, account)
     q = urllib.parse.quote("is:unread in:inbox")
     lines: list[str] = []
+    saved_items: list[dict] = []
+    idx = 0
 
     for alias, tpath in targets:
         try:
@@ -322,14 +387,29 @@ def summarize_unread_sync(
                     h["name"]: h["value"]
                     for h in (full.get("payload") or {}).get("headers", [])
                 }
+                idx += 1
+                sender = headers.get("From", "?")
+                subject = headers.get("Subject", "(no subject)")
+                saved_items.append(
+                    {
+                        "n": idx,
+                        "account": alias,
+                        "id": msg_id,
+                        "from": sender,
+                        "subject": subject,
+                    }
+                )
                 prefix = f"[{alias}] " if len(targets) > 1 or alias != "default" else ""
                 lines.append(
-                    f"- {prefix}From: {headers.get('From', '?')} | "
-                    f"Subject: {headers.get('Subject', '(no subject)')} | "
+                    f"{idx}. {prefix}From: {sender} | "
+                    f"Subject: {subject} | "
                     f"Snippet: {full.get('snippet', '')}"
                 )
         except Exception as exc:
             lines.append(f"- [{alias}] Error fetching unread: {exc}")
+
+    if conn is not None and saved_items:
+        save_last_email_list(conn, saved_items)
 
     if not lines:
         return "No unread emails in your inbox."
@@ -337,7 +417,8 @@ def summarize_unread_sync(
     try:
         prompt = (
             f"{PLAIN_TEXT_RULES}\n\n"
-            "Summarize these unread emails briefly with priority/action items (keep account tags like [bizwerks] / [personal] if shown):\n\n"
+            "Summarize these unread emails briefly with priority/action items. "
+            "ALWAYS keep each email's exact number (1., 2., 3., ...) and account tag ([bizwerks], [personal], etc.) so the user can say 'trash 3 and 5-9':\n\n"
             + "\n".join(lines)
         )
         return strip_markdown(call_llm(env, prompt))
@@ -402,6 +483,50 @@ def preview_trash_sync(
         return f"Trash preview failed: {exc}"
 
 
+def preview_trash_by_numbers_sync(
+    env: dict[str, str], conn: sqlite3.Connection, selection: str
+) -> str:
+    saved = get_last_email_list(conn)
+    if not saved:
+        return "No recent numbered email list to select from. List or search emails first."
+
+    nums = parse_selection_indices(selection, len(saved))
+    if not nums:
+        return f"No valid email numbers in '{selection}' (valid range: 1-{len(saved)})."
+
+    by_num = {int(item["n"]): item for item in saved if "n" in item}
+    selected: list[dict] = []
+    preview_lines: list[str] = []
+    for n in nums:
+        item = by_num.get(n)
+        if not item:
+            continue
+        selected.append({"account": item["account"], "id": item["id"]})
+        if len(preview_lines) < 12:
+            sender = str(item.get("from", "?"))[:40]
+            subj = str(item.get("subject", "(no subject)"))[:60]
+            preview_lines.append(f"{n}. [{item['account']}] {sender} - {subj}")
+
+    if not selected:
+        return f"No matching emails found for '{selection}'."
+    if len(selected) > len(preview_lines):
+        preview_lines.append(f"...and {len(selected) - len(preview_lines)} more.")
+
+    pending = {
+        "query": f"selection:{selection}",
+        "items": selected,
+        "ts": int(time.time()),
+    }
+    set_state(conn, "pending_trash", json.dumps(pending))
+    log.info("trash staged selection=%r count=%s", selection, len(selected))
+
+    return (
+        f"Ready to move {len(selected)} email(s) to Trash:\n"
+        + "\n".join(preview_lines)
+        + "\n\nReply CONFIRM within 5 minutes to proceed, or CANCEL to abort."
+    )
+
+
 def execute_pending_trash_sync(
     env: dict[str, str], conn: sqlite3.Connection
 ) -> str:
@@ -418,16 +543,31 @@ def execute_pending_trash_sync(
     if int(time.time()) - int(pending.get("ts", 0)) > 300:
         return "Pending trash expired (over 5 minutes). Run the request again."
 
-    ids = pending.get("ids") or []
     query = pending.get("query", "")
-    alias = pending.get("account") or None
-    if not ids:
+    items = pending.get("items") or []
+    ids = pending.get("ids") or []
+    if not items and not ids:
         return "No emails queued to trash."
 
     try:
+        trashed = 0
+        if items:
+            counts: dict[str, int] = {}
+            token_cache: dict[str, str] = {}
+            for entry in items:
+                resolved_alias, tpath = resolve_account(env, entry.get("account"))
+                if resolved_alias not in token_cache:
+                    token_cache[resolved_alias] = get_access_token(env, token_path=tpath)
+                gmail_req("POST", f"/messages/{entry['id']}/trash", token_cache[resolved_alias], {})
+                counts[resolved_alias] = counts.get(resolved_alias, 0) + 1
+                trashed += 1
+            breakdown = ", ".join(f"{a}: {c}" for a, c in counts.items())
+            log.info("trash executed query=%r trashed=%s breakdown=%s", query, trashed, breakdown)
+            return f"Moved {trashed} email(s) to Trash ({breakdown})."
+
+        alias = pending.get("account") or None
         resolved_alias, tpath = resolve_account(env, alias)
         token = get_access_token(env, token_path=tpath)
-        trashed = 0
         for msg_id in ids:
             gmail_req("POST", f"/messages/{msg_id}/trash", token, {})
             trashed += 1

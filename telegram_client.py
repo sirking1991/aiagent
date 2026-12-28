@@ -9,8 +9,11 @@ from gmail_client import (
     execute_pending_trash_sync,
     get_cached_labels,
     get_gmail_accounts,
+    get_last_email_list,
+    preview_trash_by_numbers_sync,
     preview_trash_sync,
     read_email_raw,
+    save_last_email_list,
     search_messages_raw,
     summarize_unread_sync,
 )
@@ -66,16 +69,31 @@ def send_telegram(env: dict[str, str], text: str) -> None:
         log.warning("tg send failed: %s", exc)
 
 
-def format_triage_alerts(alerts: list[dict]) -> str:
+def format_triage_alerts(
+    alerts: list[dict], conn: sqlite3.Connection | None = None
+) -> str:
     lines = ["New priority email(s):"]
-    for item in alerts:
+    saved_items: list[dict] = []
+    for idx, item in enumerate(alerts, start=1):
         acct = str(item.get("account") or "").strip()
         acct_tag = f"[{acct}] " if acct else ""
         tag = str(item.get("category", "client")).upper()
         sender = str(item.get("from", "?"))[:60]
         subject = str(item.get("subject", "(no subject)"))[:80]
         suffix = " (draft ready)" if item.get("drafted") else ""
-        lines.append(f"- {acct_tag}[{tag}] {sender}: {subject}{suffix}")
+        lines.append(f"{idx}. {acct_tag}[{tag}] {sender}: {subject}{suffix}")
+        if item.get("id") and acct:
+            saved_items.append(
+                {
+                    "n": idx,
+                    "account": acct,
+                    "id": str(item["id"]),
+                    "from": str(item.get("from", "?")),
+                    "subject": str(item.get("subject", "(no subject)")),
+                }
+            )
+    if conn is not None and saved_items:
+        save_last_email_list(conn, saved_items)
     return "\n".join(lines)
 
 
@@ -189,6 +207,12 @@ def _handle_with_tools(
                 env, conn, q, limit=min(max(limit, 1), 20), account=acct
             )
 
+        if tool == "preview_trash_numbers":
+            selection = str(plan.get("selection") or "").strip()
+            if not selection:
+                return "Specify which email numbers to trash (e.g. 'trash 3 and 5-9')."
+            return preview_trash_by_numbers_sync(env, conn, selection)
+
         if tool == "run_triage":
             acct = str(plan.get("account") or "").strip() or None
             if acct and acct.lower() != "all":
@@ -200,12 +224,12 @@ def _handle_with_tools(
                 f"drafts={stats['drafts']}, categories={stats['by_cat']}"
             )
             if stats.get("alerts"):
-                summary += "\n\n" + format_triage_alerts(stats["alerts"])
+                summary += "\n\n" + format_triage_alerts(stats["alerts"], conn=conn)
             return summary
 
         if tool == "summarize_unread":
             acct = str(plan.get("account") or "").strip() or None
-            return summarize_unread_sync(env, limit=10, account=acct)
+            return summarize_unread_sync(env, limit=10, account=acct, conn=conn)
 
         if tool == "list_labels":
             acct = str(plan.get("account") or "").strip() or None
@@ -221,7 +245,7 @@ def _handle_with_tools(
             acct = str(plan.get("account") or "").strip() or None
             try:
                 res = search_messages_raw(
-                    env, q, limit=min(max(limit, 1), 10), account=acct
+                    env, q, limit=min(max(limit, 1), 10), account=acct, conn=conn
                 )
             except Exception as exc:
                 res = f"Search failed: {exc}"
@@ -233,8 +257,19 @@ def _handle_with_tools(
         if tool == "read_email":
             mid = str(plan.get("message_id") or "").strip()
             acct = str(plan.get("account") or "").strip() or None
+            num = plan.get("number")
+            if num is not None and not mid:
+                try:
+                    target_n = int(num)
+                    for item in get_last_email_list(conn):
+                        if int(item.get("n", 0)) == target_n:
+                            mid = str(item["id"])
+                            acct = str(item["account"])
+                            break
+                except Exception:
+                    pass
             if not mid:
-                history_parts.append("Tool read_email failed: missing message_id.")
+                history_parts.append("Tool read_email failed: missing message_id or valid number.")
                 continue
             try:
                 res = read_email_raw(env, mid, account=acct)
