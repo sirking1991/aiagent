@@ -4,6 +4,8 @@ import time
 import urllib.error
 import urllib.request
 
+from config import log
+
 PLAIN_TEXT_RULES = (
     "Output plain text only for Telegram. Do NOT use Markdown syntax "
     "(no ### headings, no **bold**, no *italics*, no backticks). "
@@ -188,7 +190,7 @@ Rules:
 - For birthday/gift/occasion reminders where preparation makes sense (e.g. sending flowers), default to lead_days=2 and recurrence="yearly" unless the user specifies otherwise. Mention both the lead-time date and the main date in your final reply.
 - When no time is given for a date reminder, default to 09:00 in the user's timezone.
 - For local businesses, clinics, restaurants, shops, services, addresses, phone numbers, ratings, or places near a location, ALWAYS call search_places first instead of answering from memory. Include the verified names, addresses, phone numbers, and ratings in your reply.
-- When the user asks to change your own code/behavior, first call list_source_files / read_source_file, then propose_code_update with an exact unique target snippet. It tests the patch in a temp dir and pushes a self-update/* branch to GitHub for review without modifying live main. Return the branch name and GitHub compare URL clearly.
+- When the user asks to change, fix, or optimize your own code/behavior, NEVER reply with plain text first — ALWAYS call list_source_files or read_source_file first, then propose_code_update with an exact unique target snippet. It tests the patch in a temp dir and pushes a self-update/* branch to GitHub for review without modifying live main. Return the branch name and GitHub compare URL clearly.
 - When the user says "pull updates" or "update yourself from GitHub" after merging, call pull_updates.
 - Prefer exact label names from the live Gmail labels list above (e.g. label:AI/newsletter) rather than guessing subject:<name>.
 - For deleting/trashing emails by search query, use preview_trash. For deleting/trashing strictly by list number (e.g. "trash 3 and 5-9", "delete #2", "trash A1"), use preview_trash_numbers (the system enforces confirmation in Python). Priority alert numbers start with A (A1, A2, ...) and are stored separately from your numbered search/list results (1, 2, 3, ...).
@@ -202,15 +204,17 @@ Rules:
 
 User message: {user_message}"""
 
-    parsed = _parse_json_object(call_llm(env, prompt, media_parts=media_parts))
+    raw = call_llm(env, prompt, media_parts=media_parts)
+    parsed = _parse_json_object(raw)
     if parsed and parsed.get("tool"):
         return parsed
+    log.warning("plan_tool_call json parse failed raw=%r", (raw or "")[:200])
     return {
         "tool": "answer",
         "text": strip_markdown(
             call_llm(
                 env,
-                f"{PLAIN_TEXT_RULES}\n\n{user_message}",
+                f"You are a helpful personal assistant on Telegram. Answer the user naturally and never repeat their message verbatim.\n{PLAIN_TEXT_RULES}\n\nUser message: {user_message}",
                 media_parts=media_parts,
             )
         ),

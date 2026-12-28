@@ -62,6 +62,25 @@ from self_update import (
 from tools.research import search_places_sync
 
 
+def send_chat_action(env: dict[str, str], action: str = "typing") -> None:
+    token = env.get("TELEGRAM_BOT_TOKEN", "").strip()
+    chat_id = env.get("TELEGRAM_CHAT_ID", "").strip()
+    if not token or not chat_id:
+        return
+    payload = json.dumps({"chat_id": int(chat_id), "action": action}).encode("utf-8")
+    req = urllib.request.Request(
+        f"https://api.telegram.org/bot{token}/sendChatAction",
+        data=payload,
+        headers={"Content-Type": "application/json"},
+        method="POST",
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=10) as resp:
+            resp.read()
+    except Exception:
+        pass
+
+
 def send_telegram(env: dict[str, str], text: str) -> None:
     token = env.get("TELEGRAM_BOT_TOKEN", "").strip()
     chat_id = env.get("TELEGRAM_CHAT_ID", "").strip()
@@ -191,6 +210,14 @@ def _handle_with_tools(
     open_tasks = get_open_tasks(conn, chat_id)
     open_tasks_text = format_open_tasks_for_prompt(open_tasks)
     history_parts: list[str] = []
+    send_chat_action(env, "typing")
+    sent_status: set[str] = set()
+
+    def _progress(msg_text: str) -> None:
+        if msg_text not in sent_status:
+            sent_status.add(msg_text)
+            send_telegram(env, msg_text)
+        send_chat_action(env, "typing")
 
     for step in range(4):
         plan = plan_tool_call(
@@ -233,6 +260,7 @@ def _handle_with_tools(
             return preview_trash_by_numbers_sync(env, conn, selection)
 
         if tool == "run_triage":
+            _progress("Running email triage...")
             acct = str(plan.get("account") or "").strip() or None
             if acct and acct.lower() != "all":
                 stats = run_triage(env, conn, call_llm, limit=5, account=acct)
@@ -247,6 +275,7 @@ def _handle_with_tools(
             return summary
 
         if tool == "summarize_unread":
+            _progress("Summarizing unread emails...")
             acct = str(plan.get("account") or "").strip() or None
             return summarize_unread_sync(env, limit=10, account=acct, conn=conn)
 
@@ -495,6 +524,7 @@ def _handle_with_tools(
 
         # --- Local research (Google Places) ---
         if tool == "search_places":
+            _progress("Searching Google Places...")
             q = str(plan.get("query") or body).strip()
             limit = int(plan.get("limit") or 5)
             try:
@@ -506,6 +536,7 @@ def _handle_with_tools(
 
         # --- Self-update (branch mode + pull updates) ---
         if tool == "list_source_files":
+            _progress("Inspecting codebase...")
             files = list_source_files()
             history_parts.append(
                 "Tool list_source_files result:\n" + "\n".join(f"- {f}" for f in files)
@@ -514,6 +545,7 @@ def _handle_with_tools(
 
         if tool == "read_source_file":
             rel = str(plan.get("path") or "").strip()
+            _progress(f"Reading {rel}...")
             try:
                 content = read_source_file(rel)
                 history_parts.append(f"Tool read_source_file({rel!r}) result:\n{content}")
@@ -523,6 +555,7 @@ def _handle_with_tools(
 
         if tool == "propose_code_update":
             rel = str(plan.get("path") or "").strip()
+            _progress(f"Testing & pushing update branch for {rel}...")
             target = str(plan.get("target") or "")
             replacement = str(plan.get("replacement") or "")
             summary = str(plan.get("summary") or f"Update {rel}").strip()
@@ -546,6 +579,7 @@ def _handle_with_tools(
             continue
 
         if tool == "pull_updates":
+            _progress("Pulling updates & running tests...")
             try:
                 res = pull_and_verify_main()
             except Exception as exc:
