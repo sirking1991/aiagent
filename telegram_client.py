@@ -1,9 +1,12 @@
 import datetime
 import json
 import sqlite3
+import subprocess
+import threading
+import time
 import urllib.request
 
-from config import log
+from config import BASE_DIR, LOG_PATH, log
 from db import get_state, set_state
 from gmail_client import (
     execute_pending_trash_sync,
@@ -60,6 +63,106 @@ from self_update import (
     read_source_file,
 )
 from tools.research import search_places_sync
+
+
+_START_TS = time.time()
+_ACTIVE_LOCK = threading.Lock()
+_ACTIVE_TASK: str = ""
+
+
+def _set_active_task(label: str) -> None:
+    global _ACTIVE_TASK
+    with _ACTIVE_LOCK:
+        _ACTIVE_TASK = label
+
+
+def _get_active_task() -> str:
+    with _ACTIVE_LOCK:
+        return _ACTIVE_TASK
+
+
+def _format_uptime(seconds: float) -> str:
+    secs = max(0, int(seconds))
+    h, rem = divmod(secs, 3600)
+    m, s = divmod(rem, 60)
+    if h:
+        return f"{h}h {m}m"
+    if m:
+        return f"{m}m {s}s"
+    return f"{s}s"
+
+
+def format_tasks_status(conn: sqlite3.Connection, chat_id: str) -> str:
+    import os
+
+    uptime = _format_uptime(time.time() - _START_TS)
+    active = _get_active_task()
+    lines = [
+        f"Agent Status (PID {os.getpid()}, up {uptime})",
+        f"Active now: {active or 'Idle'}",
+        "",
+    ]
+
+    # Pending trash
+    pending_trash_raw = get_state(conn, "pending_trash")
+    open_tasks = get_open_tasks(conn, chat_id)
+    if pending_trash_raw or open_tasks:
+        lines.append("Waiting on you:")
+        if pending_trash_raw:
+            try:
+                pt = json.loads(pending_trash_raw)
+                cnt = len(pt.get("items") or pt.get("ids") or [])
+                lines.append(f"- [CONFIRM] Trash {cnt} email(s) ({pt.get('query', '')})")
+            except Exception:
+                lines.append("- [CONFIRM] Pending trash action")
+        for t in open_tasks[:5]:
+            kind = str(t.get("kind", "task")).upper()
+            lines.append(f"- [{kind}] #{t['id']} {t.get('intent')}: {str(t.get('original_request', ''))[:60]}")
+        lines.append("")
+    else:
+        lines.append("Waiting on you: none\n")
+
+    # Upcoming reminders
+    rems = list_reminders(conn, chat_id, status="active", limit=5)
+    if rems:
+        lines.append("Upcoming reminders:")
+        for r in rems:
+            lines.append(f"- {_format_reminder_row(r)}")
+        lines.append("")
+    else:
+        lines.append("Upcoming reminders: none\n")
+
+    # Self-update branches
+    try:
+        br = subprocess.run(
+            ["git", "branch", "--list", "self-update/*"],
+            cwd=str(BASE_DIR),
+            capture_output=True,
+            text=True,
+            timeout=5,
+        )
+        branches = [ln.strip().lstrip("* ").strip() for ln in br.stdout.splitlines() if ln.strip()]
+        if branches:
+            lines.append("Self-update branches:")
+            for b in branches[-5:]:
+                lines.append(f"- {b}")
+            lines.append("")
+    except Exception:
+        pass
+
+    # Recent log lines
+    try:
+        if LOG_PATH.exists():
+            raw_lines = LOG_PATH.read_text(encoding="utf-8", errors="replace").splitlines()
+            tail = [ln for ln in raw_lines[-20:] if ln.strip()][-5:]
+            if tail:
+                lines.append("Recent activity:")
+                for ln in tail:
+                    lines.append(f"- {ln[:120]}")
+    except Exception:
+        pass
+
+    return "\n".join(lines).strip()[:4000]
 
 
 def send_chat_action(env: dict[str, str], action: str = "typing") -> None:
@@ -214,6 +317,7 @@ def _handle_with_tools(
     sent_status: set[str] = set()
 
     def _progress(msg_text: str) -> None:
+        _set_active_task(msg_text)
         if msg_text not in sent_status:
             sent_status.add(msg_text)
             send_telegram(env, msg_text)
@@ -668,6 +772,11 @@ def poll_telegram_commands_sync(
             send_telegram(env, reply)
             continue
 
+        if lower in ("tasks", "/tasks", "activity", "/activity"):
+            log.info("tg cmd chat=%s action=tasks", chat_id)
+            send_telegram(env, format_tasks_status(conn, chat_id))
+            continue
+
         if lower in ("confirm", "/confirm", "yes") and get_state(conn, "pending_trash"):
             log.info("tg cmd chat=%s action=confirm_trash", chat_id)
             send_telegram(env, execute_pending_trash_sync(env, conn))
@@ -698,9 +807,13 @@ def poll_telegram_commands_sync(
                 send_telegram(env, "Pending action cancelled.")
                 continue
 
-        reply = _handle_with_tools(
-            env, conn, body, chat_id, media_parts=media_parts
-        )
+        _set_active_task(f"Handling: {body[:50]}")
+        try:
+            reply = _handle_with_tools(
+                env, conn, body, chat_id, media_parts=media_parts
+            )
+        finally:
+            _set_active_task("")
         if is_voice:
             try:
                 spoken = summarize_for_voice(env, reply)
