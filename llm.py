@@ -18,7 +18,11 @@ def strip_markdown(text: str) -> str:
     return cleaned.strip()
 
 
-def call_llm(env: dict[str, str], prompt: str) -> str:
+def call_llm(
+    env: dict[str, str],
+    prompt: str,
+    media_parts: list[dict] | None = None,
+) -> str:
     api_key = env.get("LLM_API_KEY", "").strip()
     endpoint = env.get("LLM_ENDPOINT", "").strip()
     if not api_key or not endpoint:
@@ -26,9 +30,13 @@ def call_llm(env: dict[str, str], prompt: str) -> str:
 
     sep = "&" if "?" in endpoint else "?"
     url = f"{endpoint}{sep}key={api_key}"
-    payload = json.dumps(
-        {"contents": [{"parts": [{"text": prompt}]}]}
-    ).encode("utf-8")
+    parts: list[dict] = [{"text": prompt}]
+    for mp in media_parts or []:
+        mime = str(mp.get("mime_type") or "").strip()
+        data_b64 = str(mp.get("data_b64") or "").strip()
+        if mime and data_b64:
+            parts.append({"inlineData": {"mimeType": mime, "data": data_b64}})
+    payload = json.dumps({"contents": [{"parts": parts}]}).encode("utf-8")
 
     retry_codes = {429, 500, 502, 503, 504}
     backoffs = (2, 4, 8)
@@ -94,6 +102,7 @@ def plan_tool_call(
     timezone_name: str = "Asia/Manila",
     open_tasks_text: str = "",
     gmail_accounts: list[str] | None = None,
+    media_parts: list[dict] | None = None,
 ) -> dict:
     label_list = ", ".join(labels) if labels else "(none discovered)"
     acct_block = (
@@ -185,12 +194,16 @@ Rules:
 
 User message: {user_message}"""
 
-    parsed = _parse_json_object(call_llm(env, prompt))
+    parsed = _parse_json_object(call_llm(env, prompt, media_parts=media_parts))
     if parsed and parsed.get("tool"):
         return parsed
     return {
         "tool": "answer",
         "text": strip_markdown(
-            call_llm(env, f"{PLAIN_TEXT_RULES}\n\n{user_message}")
+            call_llm(
+                env,
+                f"{PLAIN_TEXT_RULES}\n\n{user_message}",
+                media_parts=media_parts,
+            )
         ),
     }

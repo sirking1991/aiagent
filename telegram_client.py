@@ -20,6 +20,12 @@ from gmail_client import (
     summarize_unread_sync,
 )
 from llm import call_llm, plan_tool_call, strip_markdown
+from media import (
+    extract_telegram_media,
+    send_telegram_voice,
+    summarize_for_voice,
+    synthesize_speech_ogg,
+)
 from memory_store import (
     delete_fact,
     delete_person,
@@ -164,7 +170,11 @@ def _stage_delete_confirmation(
 
 
 def _handle_with_tools(
-    env: dict[str, str], conn: sqlite3.Connection, body: str, chat_id: str
+    env: dict[str, str],
+    conn: sqlite3.Connection,
+    body: str,
+    chat_id: str,
+    media_parts: list[dict] | None = None,
 ) -> str:
     last_ctx = get_state(conn, "last_context")
     gmail_accounts = [a for a, _ in get_gmail_accounts(env)]
@@ -187,6 +197,7 @@ def _handle_with_tools(
             timezone_name=tz_name,
             open_tasks_text=open_tasks_text,
             gmail_accounts=gmail_accounts,
+            media_parts=media_parts if step == 0 else None,
         )
         tool = str(plan.get("tool", "answer")).strip()
         log.info("tg cmd chat=%s step=%s tool=%s", chat_id, step + 1, tool)
@@ -500,6 +511,7 @@ def _handle_with_tools(
             timezone_name=tz_name,
             open_tasks_text=open_tasks_text,
             gmail_accounts=gmail_accounts,
+            media_parts=media_parts if step == 0 else None,
         )
         if final_plan.get("tool") == "answer" and final_plan.get("text"):
             return strip_markdown(str(final_plan["text"]))
@@ -540,6 +552,21 @@ def poll_telegram_commands_sync(
             continue
 
         body = (msg.get("text") or "").strip()
+        media_parts: list[dict] = []
+        is_voice = False
+        if msg.get("photo") or msg.get("voice") or msg.get("audio"):
+            try:
+                body, media_parts, is_voice = extract_telegram_media(env, msg)
+                log.info(
+                    "tg media chat=%s voice=%s parts=%s",
+                    chat_id,
+                    is_voice,
+                    len(media_parts),
+                )
+            except Exception as exc:
+                log.warning("tg media download failed: %s", exc)
+                send_telegram(env, f"Could not read that attachment: {exc}")
+                continue
         if not body:
             continue
         lower = body.lower()
@@ -581,7 +608,16 @@ def poll_telegram_commands_sync(
                 send_telegram(env, "Pending action cancelled.")
                 continue
 
-        reply = _handle_with_tools(env, conn, body, chat_id)
+        reply = _handle_with_tools(
+            env, conn, body, chat_id, media_parts=media_parts
+        )
+        if is_voice:
+            try:
+                spoken = summarize_for_voice(env, reply)
+                ogg = synthesize_speech_ogg(env, spoken)
+                send_telegram_voice(env, ogg)
+            except Exception as exc:
+                log.warning("voice reply failed: %s", exc)
         send_telegram(env, reply)
         set_state(conn, "last_context", f"User: {body}\nBot: {reply[:400]}")
 
