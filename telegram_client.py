@@ -9,10 +9,12 @@ from gmail_client import (
     execute_pending_trash_sync,
     get_cached_labels,
     get_gmail_accounts,
+    get_last_alert_list,
     get_last_email_list,
     preview_trash_by_numbers_sync,
     preview_trash_sync,
     read_email_raw,
+    save_last_alert_list,
     save_last_email_list,
     search_messages_raw,
     summarize_unread_sync,
@@ -81,7 +83,7 @@ def format_triage_alerts(
         sender = str(item.get("from", "?"))[:60]
         subject = str(item.get("subject", "(no subject)"))[:80]
         suffix = " (draft ready)" if item.get("drafted") else ""
-        lines.append(f"{idx}. {acct_tag}[{tag}] {sender}: {subject}{suffix}")
+        lines.append(f"A{idx}. {acct_tag}[{tag}] {sender}: {subject}{suffix}")
         if item.get("id") and acct:
             saved_items.append(
                 {
@@ -93,7 +95,7 @@ def format_triage_alerts(
                 }
             )
     if conn is not None and saved_items:
-        save_last_email_list(conn, saved_items)
+        save_last_alert_list(conn, saved_items)
     return "\n".join(lines)
 
 
@@ -260,8 +262,14 @@ def _handle_with_tools(
             num = plan.get("number")
             if num is not None and not mid:
                 try:
-                    target_n = int(num)
-                    for item in get_last_email_list(conn):
+                    raw_num = str(num).strip().lower()
+                    if raw_num.startswith("a"):
+                        target_n = int(raw_num[1:])
+                        source_list = get_last_alert_list(conn)
+                    else:
+                        target_n = int(raw_num)
+                        source_list = get_last_email_list(conn)
+                    for item in source_list:
                         if int(item.get("n", 0)) == target_n:
                             mid = str(item["id"])
                             acct = str(item["account"])

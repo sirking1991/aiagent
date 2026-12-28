@@ -136,7 +136,7 @@ Gmail & ops:
 - {{"tool": "summarize_unread", "account": "<optional account alias or omit for all>"}}
 - {{"tool": "run_triage", "account": "<optional account alias or omit for all>"}}
 - {{"tool": "preview_trash", "query": "<valid Gmail search query>", "limit": 20, "account": "<optional account alias>"}}
-- {{"tool": "preview_trash_numbers", "selection": "<e.g. 3 and 5-9>"}}
+- {{"tool": "preview_trash_numbers", "selection": "<e.g. 3 and 5-9, or A1-A2 for priority alerts>"}}
 - {{"tool": "check_endpoints"}}
 
 Memory (people & facts):
@@ -174,7 +174,8 @@ Rules:
 - When no time is given for a date reminder, default to 09:00 in the user's timezone.
 - For local businesses, clinics, restaurants, shops, services, addresses, phone numbers, ratings, or places near a location, ALWAYS call search_places first instead of answering from memory. Include the verified names, addresses, phone numbers, and ratings in your reply.
 - Prefer exact label names from the live Gmail labels list above (e.g. label:AI/newsletter) rather than guessing subject:<name>.
-- For deleting/trashing emails by search query, use preview_trash. For deleting/trashing by list number (e.g. "trash 3 and 5-9", "delete #2"), use preview_trash_numbers (the system enforces confirmation in Python).
+- For deleting/trashing emails by search query, use preview_trash. For deleting/trashing strictly by list number (e.g. "trash 3 and 5-9", "delete #2", "trash A1"), use preview_trash_numbers (the system enforces confirmation in Python). Priority alert numbers start with A (A1, A2, ...) and are stored separately from your numbered search/list results (1, 2, 3, ...).
+- If the user pastes specific email subjects/senders to trash instead of just numbers, use preview_trash with a matching Gmail query rather than assuming the pasted list matches last_email_list.
 - When presenting emails from search_mail, ALWAYS keep their exact numbers (1., 2., 3., ...) and account tags ([bizwerks], [personal], [clinix], [revex]) so the user can refer to them by number.
 - For delete_person / delete_fact, call the tool directly (Python enforces a confirmation prompt automatically).
 - If the user refers to "it", "that", or "them", resolve using Recent conversation context.

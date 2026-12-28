@@ -20,6 +20,7 @@ _TOKEN_LOCKS: dict[str, threading.Lock] = {}
 LABELS_CACHE_KEY = "gmail_labels_cache"
 LABELS_CACHE_TTL_SEC = 600
 LAST_EMAIL_LIST_KEY = "last_email_list"
+LAST_ALERT_LIST_KEY = "last_alert_list"
 
 
 def save_last_email_list(conn: sqlite3.Connection, items: list[dict]) -> None:
@@ -28,6 +29,21 @@ def save_last_email_list(conn: sqlite3.Connection, items: list[dict]) -> None:
 
 def get_last_email_list(conn: sqlite3.Connection) -> list[dict]:
     raw = get_state(conn, LAST_EMAIL_LIST_KEY)
+    if not raw:
+        return []
+    try:
+        parsed = json.loads(raw)
+        return parsed if isinstance(parsed, list) else []
+    except Exception:
+        return []
+
+
+def save_last_alert_list(conn: sqlite3.Connection, items: list[dict]) -> None:
+    set_state(conn, LAST_ALERT_LIST_KEY, json.dumps(items, ensure_ascii=False))
+
+
+def get_last_alert_list(conn: sqlite3.Connection) -> list[dict]:
+    raw = get_state(conn, LAST_ALERT_LIST_KEY)
     if not raw:
         return []
     try:
@@ -486,13 +502,25 @@ def preview_trash_sync(
 def preview_trash_by_numbers_sync(
     env: dict[str, str], conn: sqlite3.Connection, selection: str
 ) -> str:
-    saved = get_last_email_list(conn)
-    if not saved:
-        return "No recent numbered email list to select from. List or search emails first."
+    stripped = selection.strip().lower()
+    use_alerts = bool(re.search(r"\ba\d+", stripped))
+    if use_alerts:
+        saved = get_last_alert_list(conn)
+        cleaned_sel = re.sub(r"\ba(\d+)", r"\1", stripped)
+        label_prefix = "A"
+        list_name = "priority alert list"
+    else:
+        saved = get_last_email_list(conn)
+        cleaned_sel = selection
+        label_prefix = ""
+        list_name = "numbered email list"
 
-    nums = parse_selection_indices(selection, len(saved))
+    if not saved:
+        return f"No recent {list_name} to select from. List or search emails first."
+
+    nums = parse_selection_indices(cleaned_sel, len(saved))
     if not nums:
-        return f"No valid email numbers in '{selection}' (valid range: 1-{len(saved)})."
+        return f"No valid email numbers in '{selection}' (valid range: {label_prefix}1-{label_prefix}{len(saved)})."
 
     by_num = {int(item["n"]): item for item in saved if "n" in item}
     selected: list[dict] = []
@@ -505,7 +533,7 @@ def preview_trash_by_numbers_sync(
         if len(preview_lines) < 12:
             sender = str(item.get("from", "?"))[:40]
             subj = str(item.get("subject", "(no subject)"))[:60]
-            preview_lines.append(f"{n}. [{item['account']}] {sender} - {subj}")
+            preview_lines.append(f"{label_prefix}{n}. [{item['account']}] {sender} - {subj}")
 
     if not selected:
         return f"No matching emails found for '{selection}'."
