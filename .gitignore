@@ -1,0 +1,17 @@
+# Secrets & OAuth tokens
+.env
+token.json
+
+# Runtime state & logs
+*.db
+*.db-*
+*.log
+*.log.*
+
+# Python bytecode
+__pycache__/
+*.pyc
+
+# Backups
+*.bak
+backup_pre_*/

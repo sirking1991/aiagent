@@ -1,0 +1,183 @@
+import json
+import re
+import time
+import urllib.error
+import urllib.request
+
+PLAIN_TEXT_RULES = (
+    "Output plain text only for Telegram. Do NOT use Markdown syntax "
+    "(no ### headings, no **bold**, no *italics*, no backticks). "
+    "Use simple '-' bullets when listing items."
+)
+
+
+def strip_markdown(text: str) -> str:
+    cleaned = re.sub(r"^\s*#{1,6}\s+", "", text, flags=re.MULTILINE)
+    cleaned = re.sub(r"\*\*(.+?)\*\*", r"\1", cleaned)
+    cleaned = re.sub(r"`([^`]+)`", r"\1", cleaned)
+    return cleaned.strip()
+
+
+def call_llm(env: dict[str, str], prompt: str) -> str:
+    api_key = env.get("LLM_API_KEY", "").strip()
+    endpoint = env.get("LLM_ENDPOINT", "").strip()
+    if not api_key or not endpoint:
+        return "LLM not configured."
+
+    sep = "&" if "?" in endpoint else "?"
+    url = f"{endpoint}{sep}key={api_key}"
+    payload = json.dumps(
+        {"contents": [{"parts": [{"text": prompt}]}]}
+    ).encode("utf-8")
+
+    retry_codes = {429, 500, 502, 503, 504}
+    backoffs = (2, 4, 8)
+    last_err = ""
+
+    for attempt in range(len(backoffs) + 1):
+        req = urllib.request.Request(
+            url,
+            data=payload,
+            headers={"Content-Type": "application/json"},
+            method="POST",
+        )
+        try:
+            with urllib.request.urlopen(req, timeout=30) as resp:
+                data = json.loads(resp.read().decode("utf-8"))
+            candidates = data.get("candidates") or []
+            parts = candidates[0]["content"]["parts"]
+            text = "\n".join(p.get("text", "") for p in parts).strip()
+            return text or "[LLM returned empty response]"
+        except urllib.error.HTTPError as exc:
+            last_err = f"HTTP Error {exc.code}: {exc.reason}"
+            if exc.code not in retry_codes or attempt == len(backoffs):
+                break
+        except Exception as exc:
+            last_err = str(exc)
+            if attempt == len(backoffs):
+                break
+
+        time.sleep(backoffs[attempt])
+
+    return f"[LLM error: {last_err}]"
+
+
+def _parse_json_object(raw: str) -> dict | None:
+    cleaned = raw.strip()
+    if cleaned.startswith("```"):
+        cleaned = re.sub(r"^```(?:json)?\s*", "", cleaned)
+        cleaned = re.sub(r"\s*```$", "", cleaned)
+    try:
+        parsed = json.loads(cleaned)
+        if isinstance(parsed, dict):
+            return parsed
+    except Exception:
+        pass
+    match = re.search(r"\{.*\}", cleaned, flags=re.DOTALL)
+    if match:
+        try:
+            parsed = json.loads(match.group(0))
+            if isinstance(parsed, dict):
+                return parsed
+        except Exception:
+            pass
+    return None
+
+
+def plan_tool_call(
+    env: dict[str, str],
+    user_message: str,
+    labels: list[str],
+    last_context: str = "",
+    tool_history: str = "",
+    now_local: str = "",
+    timezone_name: str = "Asia/Manila",
+    open_tasks_text: str = "",
+) -> dict:
+    label_list = ", ".join(labels) if labels else "(none discovered)"
+    time_block = (
+        f"\nCurrent local time: {now_local} ({timezone_name})\n"
+        if now_local
+        else f"\nTimezone: {timezone_name}\n"
+    )
+    tasks_block = (
+        f"\nOpen pending tasks (waiting for user reply or confirmation):\n{open_tasks_text}\n"
+        if open_tasks_text
+        else ""
+    )
+    ctx_block = (
+        f"\nRecent conversation context:\n{last_context}\n"
+        if last_context
+        else ""
+    )
+    hist_block = (
+        f"\nTool results from earlier in this turn:\n{tool_history}\n"
+        if tool_history
+        else ""
+    )
+
+    prompt = f"""You are a personal AI assistant on Telegram (Gmail, ops, memory, and reminders).
+Return ONLY one raw JSON object (no markdown fences).
+{time_block}{tasks_block}{ctx_block}{hist_block}
+Live Gmail labels currently in this mailbox:
+{label_list}
+
+Available tools:
+Gmail & ops:
+- {{"tool": "list_labels"}}
+- {{"tool": "search_mail", "query": "<valid Gmail search query>", "limit": 8}}
+- {{"tool": "read_email", "message_id": "<gmail message id>"}}
+- {{"tool": "summarize_unread"}}
+- {{"tool": "run_triage"}}
+- {{"tool": "preview_trash", "query": "<valid Gmail search query>", "limit": 20}}
+- {{"tool": "check_endpoints"}}
+
+Memory (people & facts):
+- {{"tool": "lookup_person", "query": "<name, nickname, relationship, or email>"}}
+- {{"tool": "upsert_person", "name": "<canonical name>", "relationship": "<optional>", "birthday": "<MM-DD or YYYY-MM-DD, optional>", "email": "<optional>", "notes": "<optional>", "aliases": ["<optional>"]}}
+- {{"tool": "list_people"}}
+- {{"tool": "search_facts", "query": "<search text>"}}
+- {{"tool": "save_fact", "category": "<general|preference|personal|work>", "subject": "<short subject>", "content": "<fact text>"}}
+- {{"tool": "delete_person", "person_id": 1}}
+- {{"tool": "delete_fact", "fact_id": 1}}
+
+Pending tasks (clarification queue):
+- {{"tool": "create_pending_task", "kind": "clarification", "original_request": "<user request>", "intent": "<e.g. create_reminder>", "collected": {{}}, "missing": ["<field1>", "<field2>"], "question_asked": "<concise question>"}}
+- {{"tool": "update_pending_task", "task_id": 1, "collected_patch": {{}}, "remaining_missing": ["<field>"]}}
+- {{"tool": "resolve_pending_task", "task_id": 1}}
+- {{"tool": "cancel_pending_task", "task_id": 1}}
+
+Reminders:
+- {{"tool": "create_reminder", "title": "<short title>", "due_at_iso": "<optional ISO datetime>", "month": 5, "day": 14, "year": null, "hour": 9, "minute": 0, "recurrence": "<none|daily|weekly|monthly|yearly>", "lead_days": 0, "person_id": null, "details": "<optional>"}}
+- {{"tool": "list_reminders"}}
+- {{"tool": "cancel_reminder", "reminder_id": 1}}
+
+Final reply:
+- {{"tool": "answer", "text": "<final plain text reply>"}}
+
+Rules:
+- ALWAYS call lookup_person or search_facts first before assuming you know someone or before asking the user who they are.
+- If a command needs missing information (e.g. you do not know who someone is or when their birthday is), call create_pending_task(kind="clarification", ...) and THEN return {{"tool": "answer", "text": "<one concise plain-text question covering only the missing items>"}}.
+- If there is an open clarification task and the user's message answers it, first save the new info (upsert_person / save_fact), then execute the paused intent (e.g. create_reminder), then call resolve_pending_task(task_id=...), and finally return {{"tool": "answer", ...}} confirming what was saved and scheduled. Do NOT make the user repeat their request.
+- If the user asks an unrelated question while a clarification task is open, answer it normally without cancelling the open task, and briefly remind them you are still waiting on the missing info.
+- For birthday/gift/occasion reminders where preparation makes sense (e.g. sending flowers), default to lead_days=2 and recurrence="yearly" unless the user specifies otherwise. Mention both the lead-time date and the main date in your final reply.
+- When no time is given for a date reminder, default to 09:00 in the user's timezone.
+- Prefer exact label names from the live Gmail labels list above (e.g. label:AI/newsletter) rather than guessing subject:<name>.
+- For deleting/trashing emails, always use preview_trash (the system enforces confirmation in Python).
+- For delete_person / delete_fact, call the tool directly (Python enforces a confirmation prompt automatically).
+- If the user refers to "it", "that", or "them", resolve using Recent conversation context.
+- Never invent email IDs, people, birthdays, or reminder IDs.
+- If tool results already answer the user's question, return {{"tool": "answer", "text": "..."}}.
+- {PLAIN_TEXT_RULES}
+
+User message: {user_message}"""
+
+    parsed = _parse_json_object(call_llm(env, prompt))
+    if parsed and parsed.get("tool"):
+        return parsed
+    return {
+        "tool": "answer",
+        "text": strip_markdown(
+            call_llm(env, f"{PLAIN_TEXT_RULES}\n\n{user_message}")
+        ),
+    }

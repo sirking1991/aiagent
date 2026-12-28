@@ -1,0 +1,510 @@
+import datetime
+import json
+import sqlite3
+import urllib.request
+
+from config import log
+from db import get_state, set_state
+from gmail_client import (
+    execute_pending_trash_sync,
+    get_cached_labels,
+    preview_trash_sync,
+    read_email_raw,
+    search_messages_raw,
+    summarize_unread_sync,
+)
+from llm import call_llm, plan_tool_call, strip_markdown
+from memory_store import (
+    delete_fact,
+    delete_person,
+    get_user_settings,
+    list_people,
+    lookup_person,
+    save_fact,
+    search_facts,
+    upsert_person,
+)
+from monitor import check_endpoints_sync
+from pending_tasks import (
+    cancel_pending_task,
+    create_pending_task,
+    format_open_tasks_for_prompt,
+    get_open_tasks,
+    resolve_pending_task,
+    update_pending_task,
+)
+from reminders import (
+    cancel_reminder,
+    create_reminder,
+    get_tz,
+    list_reminders,
+    parse_utc_iso,
+)
+from triage_gmail import run_triage
+
+
+def send_telegram(env: dict[str, str], text: str) -> None:
+    token = env.get("TELEGRAM_BOT_TOKEN", "").strip()
+    chat_id = env.get("TELEGRAM_CHAT_ID", "").strip()
+    if not token or not chat_id:
+        return
+    payload = json.dumps(
+        {"chat_id": int(chat_id), "text": text[:4000]}
+    ).encode("utf-8")
+    req = urllib.request.Request(
+        f"https://api.telegram.org/bot{token}/sendMessage",
+        data=payload,
+        headers={"Content-Type": "application/json"},
+        method="POST",
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=20) as resp:
+            resp.read()
+    except Exception as exc:
+        log.warning("tg send failed: %s", exc)
+
+
+def format_triage_alerts(alerts: list[dict]) -> str:
+    lines = ["New priority email(s):"]
+    for item in alerts:
+        tag = str(item.get("category", "client")).upper()
+        sender = str(item.get("from", "?"))[:60]
+        subject = str(item.get("subject", "(no subject)"))[:80]
+        suffix = " (draft ready)" if item.get("drafted") else ""
+        lines.append(f"- [{tag}] {sender}: {subject}{suffix}")
+    return "\n".join(lines)
+
+
+def _format_reminder_row(r: dict) -> str:
+    tz = get_tz(str(r.get("timezone") or "Asia/Manila"))
+    due_local = parse_utc_iso(str(r["next_due_at"])).astimezone(tz)
+    due_str = due_local.strftime("%Y-%m-%d %H:%M")
+    rec = r.get("recurrence", "none")
+    lead_part = ""
+    if r.get("next_lead_at") and not r.get("lead_sent"):
+        lead_local = parse_utc_iso(str(r["next_lead_at"])).astimezone(tz)
+        lead_part = f", early heads-up: {lead_local.strftime('%Y-%m-%d %H:%M')}"
+    return f"#{r['id']} {r['title']} (due {due_str}, repeat: {rec}{lead_part})"
+
+
+def _execute_confirmation_task(
+    conn: sqlite3.Connection, chat_id: str, task: dict
+) -> str:
+    intent = str(task.get("intent", ""))
+    collected = task.get("collected") or {}
+    task_id = int(task["id"])
+
+    if intent == "delete_person":
+        pid = int(collected.get("person_id") or 0)
+        ok = delete_person(conn, chat_id, pid)
+        resolve_pending_task(conn, chat_id, task_id)
+        return (
+            f"Deleted person #{pid} from memory."
+            if ok
+            else f"Person #{pid} was not found."
+        )
+
+    if intent == "delete_fact":
+        fid = int(collected.get("fact_id") or 0)
+        ok = delete_fact(conn, chat_id, fid)
+        resolve_pending_task(conn, chat_id, task_id)
+        return (
+            f"Deleted fact #{fid} from memory."
+            if ok
+            else f"Fact #{fid} was not found."
+        )
+
+    resolve_pending_task(conn, chat_id, task_id)
+    return f"Confirmed unknown task intent: {intent}."
+
+
+def _stage_delete_confirmation(
+    conn: sqlite3.Connection,
+    chat_id: str,
+    body: str,
+    intent: str,
+    collected: dict,
+    summary: str,
+) -> str:
+    create_pending_task(
+        conn,
+        chat_id,
+        kind="confirmation",
+        original_request=body,
+        intent=intent,
+        collected=collected,
+        missing=[],
+        question_asked=summary,
+    )
+    return f"{summary}\nReply CONFIRM within 15 minutes to proceed, or CANCEL to abort."
+
+
+def _handle_with_tools(
+    env: dict[str, str], conn: sqlite3.Connection, body: str, chat_id: str
+) -> str:
+    last_ctx = get_state(conn, "last_context")
+    labels = get_cached_labels(env, conn)
+    settings = get_user_settings(conn, chat_id)
+    tz_name = str(settings.get("timezone") or "Asia/Manila")
+    now_local = datetime.datetime.now(get_tz(tz_name)).strftime("%Y-%m-%d %H:%M %A")
+    open_tasks = get_open_tasks(conn, chat_id)
+    open_tasks_text = format_open_tasks_for_prompt(open_tasks)
+    history_parts: list[str] = []
+
+    for step in range(4):
+        plan = plan_tool_call(
+            env,
+            body,
+            labels=labels,
+            last_context=last_ctx,
+            tool_history="\n\n".join(history_parts),
+            now_local=now_local,
+            timezone_name=tz_name,
+            open_tasks_text=open_tasks_text,
+        )
+        tool = str(plan.get("tool", "answer")).strip()
+        log.info("tg cmd chat=%s step=%s tool=%s", chat_id, step + 1, tool)
+
+        if tool == "answer":
+            return strip_markdown(str(plan.get("text") or "Done."))
+
+        # --- Ops & Gmail tools ---
+        if tool == "check_endpoints":
+            alerts = check_endpoints_sync(env, conn)
+            return "All endpoints OK." if not alerts else "Alerts:\n" + "\n".join(alerts)
+
+        if tool == "preview_trash":
+            q = str(plan.get("query") or "").strip()
+            if not q:
+                return "Refused to trash: empty search query."
+            limit = int(plan.get("limit") or 20)
+            return preview_trash_sync(env, conn, q, limit=min(max(limit, 1), 20))
+
+        if tool == "run_triage":
+            stats = run_triage(env, conn, call_llm, limit=5)
+            summary = (
+                f"Triage complete: seen={stats['seen']}, "
+                f"drafts={stats['drafts']}, categories={stats['by_cat']}"
+            )
+            if stats.get("alerts"):
+                summary += "\n\n" + format_triage_alerts(stats["alerts"])
+            return summary
+
+        if tool == "summarize_unread":
+            return summarize_unread_sync(env, limit=10)
+
+        if tool == "list_labels":
+            labels = get_cached_labels(env, conn, force=True)
+            if not labels:
+                return "No Gmail labels found (or failed to fetch)."
+            return "Gmail labels:\n" + "\n".join(f"- {name}" for name in labels)
+
+        if tool == "search_mail":
+            q = str(plan.get("query") or body).strip()
+            limit = int(plan.get("limit") or 8)
+            try:
+                res = search_messages_raw(env, q, limit=min(max(limit, 1), 10))
+            except Exception as exc:
+                res = f"Search failed: {exc}"
+            history_parts.append(f"Tool search_mail(query={q!r}) result:\n{res}")
+            continue
+
+        if tool == "read_email":
+            mid = str(plan.get("message_id") or "").strip()
+            if not mid:
+                history_parts.append("Tool read_email failed: missing message_id.")
+                continue
+            try:
+                res = read_email_raw(env, mid)
+            except Exception as exc:
+                res = f"read_email failed: {exc}"
+            history_parts.append(f"Tool read_email(message_id={mid!r}) result:\n{res}")
+            continue
+
+        # --- Memory tools ---
+        if tool == "lookup_person":
+            q = str(plan.get("query") or "").strip()
+            matches = lookup_person(conn, chat_id, q) if q else []
+            history_parts.append(
+                f"Tool lookup_person(query={q!r}) result:\n{json.dumps(matches, ensure_ascii=False)}"
+            )
+            continue
+
+        if tool == "upsert_person":
+            name = str(plan.get("name") or "").strip()
+            if not name:
+                history_parts.append("Tool upsert_person failed: missing name.")
+                continue
+            try:
+                aliases = plan.get("aliases")
+                if aliases is not None and not isinstance(aliases, list):
+                    aliases = None
+                person = upsert_person(
+                    conn,
+                    chat_id,
+                    name=name,
+                    relationship=plan.get("relationship"),
+                    birthday=plan.get("birthday"),
+                    email=plan.get("email"),
+                    notes=plan.get("notes"),
+                    aliases=aliases,
+                )
+                history_parts.append(
+                    f"Tool upsert_person result:\n{json.dumps(person, ensure_ascii=False)}"
+                )
+            except Exception as exc:
+                history_parts.append(f"Tool upsert_person failed: {exc}")
+            continue
+
+        if tool == "list_people":
+            people = list_people(conn, chat_id)
+            history_parts.append(
+                f"Tool list_people result:\n{json.dumps(people, ensure_ascii=False)}"
+            )
+            continue
+
+        if tool == "search_facts":
+            q = str(plan.get("query") or "").strip()
+            facts = search_facts(conn, chat_id, q)
+            history_parts.append(
+                f"Tool search_facts(query={q!r}) result:\n{json.dumps(facts, ensure_ascii=False)}"
+            )
+            continue
+
+        if tool == "save_fact":
+            subject = str(plan.get("subject") or "").strip()
+            content = str(plan.get("content") or "").strip()
+            category = str(plan.get("category") or "general").strip()
+            if not subject or not content:
+                history_parts.append("Tool save_fact failed: subject and content required.")
+                continue
+            fact = save_fact(conn, chat_id, category, subject, content, source_msg=body)
+            history_parts.append(
+                f"Tool save_fact result:\n{json.dumps(fact, ensure_ascii=False)}"
+            )
+            continue
+
+        if tool == "delete_person":
+            pid = int(plan.get("person_id") or 0)
+            if not pid:
+                return "Refused to delete person: missing person_id."
+            return _stage_delete_confirmation(
+                conn,
+                chat_id,
+                body,
+                intent="delete_person",
+                collected={"person_id": pid},
+                summary=f"Ready to delete person #{pid} from memory.",
+            )
+
+        if tool == "delete_fact":
+            fid = int(plan.get("fact_id") or 0)
+            if not fid:
+                return "Refused to delete fact: missing fact_id."
+            return _stage_delete_confirmation(
+                conn,
+                chat_id,
+                body,
+                intent="delete_fact",
+                collected={"fact_id": fid},
+                summary=f"Ready to delete fact #{fid} from memory.",
+            )
+
+        # --- Pending task (clarification) tools ---
+        if tool == "create_pending_task":
+            try:
+                task = create_pending_task(
+                    conn,
+                    chat_id,
+                    kind=str(plan.get("kind") or "clarification"),
+                    original_request=str(plan.get("original_request") or body),
+                    intent=str(plan.get("intent") or "general"),
+                    collected=plan.get("collected") if isinstance(plan.get("collected"), dict) else {},
+                    missing=plan.get("missing") if isinstance(plan.get("missing"), list) else [],
+                    question_asked=plan.get("question_asked"),
+                )
+                open_tasks = get_open_tasks(conn, chat_id)
+                open_tasks_text = format_open_tasks_for_prompt(open_tasks)
+                history_parts.append(
+                    f"Tool create_pending_task result:\n{json.dumps(task, ensure_ascii=False)}"
+                )
+            except Exception as exc:
+                history_parts.append(f"Tool create_pending_task failed: {exc}")
+            continue
+
+        if tool == "update_pending_task":
+            tid = int(plan.get("task_id") or 0)
+            updated = update_pending_task(
+                conn,
+                chat_id,
+                tid,
+                collected_patch=plan.get("collected_patch") if isinstance(plan.get("collected_patch"), dict) else None,
+                remaining_missing=plan.get("remaining_missing") if isinstance(plan.get("remaining_missing"), list) else None,
+                question_asked=plan.get("question_asked"),
+            )
+            open_tasks = get_open_tasks(conn, chat_id)
+            open_tasks_text = format_open_tasks_for_prompt(open_tasks)
+            history_parts.append(
+                f"Tool update_pending_task result:\n{json.dumps(updated, ensure_ascii=False)}"
+            )
+            continue
+
+        if tool == "resolve_pending_task":
+            tid = int(plan.get("task_id") or 0)
+            ok = resolve_pending_task(conn, chat_id, tid)
+            open_tasks = get_open_tasks(conn, chat_id)
+            open_tasks_text = format_open_tasks_for_prompt(open_tasks)
+            history_parts.append(f"Tool resolve_pending_task(task_id={tid}) ok={ok}")
+            continue
+
+        if tool == "cancel_pending_task":
+            tid = int(plan.get("task_id") or 0)
+            ok = cancel_pending_task(conn, chat_id, tid)
+            open_tasks = get_open_tasks(conn, chat_id)
+            open_tasks_text = format_open_tasks_for_prompt(open_tasks)
+            history_parts.append(f"Tool cancel_pending_task(task_id={tid}) ok={ok}")
+            continue
+
+        # --- Reminder tools ---
+        if tool == "create_reminder":
+            title = str(plan.get("title") or "").strip()
+            if not title:
+                history_parts.append("Tool create_reminder failed: missing title.")
+                continue
+            try:
+                rem = create_reminder(
+                    conn,
+                    chat_id,
+                    title=title,
+                    due_at_iso=plan.get("due_at_iso"),
+                    month=int(plan["month"]) if plan.get("month") is not None else None,
+                    day=int(plan["day"]) if plan.get("day") is not None else None,
+                    year=int(plan["year"]) if plan.get("year") is not None else None,
+                    hour=int(plan["hour"]) if plan.get("hour") is not None else int(settings.get("default_hour", 9)),
+                    minute=int(plan["minute"]) if plan.get("minute") is not None else int(settings.get("default_minute", 0)),
+                    tz_name=tz_name,
+                    recurrence=str(plan.get("recurrence") or "none"),
+                    lead_days=int(plan.get("lead_days") or 0),
+                    person_id=int(plan["person_id"]) if plan.get("person_id") is not None else None,
+                    details=plan.get("details"),
+                )
+                formatted = _format_reminder_row(rem)
+                history_parts.append(f"Tool create_reminder result:\n{formatted}\n{json.dumps(rem, ensure_ascii=False)}")
+            except Exception as exc:
+                history_parts.append(f"Tool create_reminder failed: {exc}")
+            continue
+
+        if tool == "list_reminders":
+            items = list_reminders(conn, chat_id)
+            if not items:
+                history_parts.append("Tool list_reminders result: No active reminders.")
+            else:
+                lines = [_format_reminder_row(r) for r in items]
+                history_parts.append("Tool list_reminders result:\n" + "\n".join(lines))
+            continue
+
+        if tool == "cancel_reminder":
+            rid = int(plan.get("reminder_id") or 0)
+            ok = cancel_reminder(conn, chat_id, rid)
+            history_parts.append(f"Tool cancel_reminder(reminder_id={rid}) ok={ok}")
+            continue
+
+        return strip_markdown(str(plan.get("text") or f"Unknown action: {tool}"))
+
+    if history_parts:
+        final_plan = plan_tool_call(
+            env,
+            body + "\n\n(Now provide your final plain-text answer using the tool results above.)",
+            labels=labels,
+            last_context=last_ctx,
+            tool_history="\n\n".join(history_parts),
+            now_local=now_local,
+            timezone_name=tz_name,
+            open_tasks_text=open_tasks_text,
+        )
+        if final_plan.get("tool") == "answer" and final_plan.get("text"):
+            return strip_markdown(str(final_plan["text"]))
+        return strip_markdown("\n\n".join(history_parts))
+    return "Could not complete request."
+
+
+def poll_telegram_commands_sync(
+    env: dict[str, str], conn: sqlite3.Connection
+) -> None:
+    token = env.get("TELEGRAM_BOT_TOKEN", "").strip()
+    allowed_chat = env.get("TELEGRAM_CHAT_ID", "").strip()
+    if not token or not allowed_chat:
+        return
+
+    offset = int(get_state(conn, "tg_offset", "0") or "0")
+    url = f"https://api.telegram.org/bot{token}/getUpdates?timeout=0"
+    if offset:
+        url += f"&offset={offset}"
+
+    try:
+        with urllib.request.urlopen(url, timeout=15) as resp:
+            data = json.loads(resp.read().decode("utf-8"))
+    except Exception as exc:
+        log.warning("tg poll failed: %s", exc)
+        return
+
+    if not data.get("ok"):
+        return
+
+    for upd in data.get("result", []):
+        upd_id = int(upd["update_id"])
+        offset = max(offset, upd_id + 1)
+
+        msg = upd.get("message") or {}
+        chat_id = str((msg.get("chat") or {}).get("id", ""))
+        if chat_id != allowed_chat:
+            continue
+
+        body = (msg.get("text") or "").strip()
+        if not body:
+            continue
+        lower = body.lower()
+
+        if lower in ("status", "/status"):
+            log.info("tg cmd chat=%s action=status", chat_id)
+            alerts = check_endpoints_sync(env, conn)
+            reply = "All endpoints OK." if not alerts else "Alerts:\n" + "\n".join(alerts)
+            send_telegram(env, reply)
+            continue
+
+        if lower in ("confirm", "/confirm", "yes") and get_state(conn, "pending_trash"):
+            log.info("tg cmd chat=%s action=confirm_trash", chat_id)
+            send_telegram(env, execute_pending_trash_sync(env, conn))
+            continue
+
+        if lower in ("cancel", "/cancel", "no") and get_state(conn, "pending_trash"):
+            log.info("tg cmd chat=%s action=cancel_trash", chat_id)
+            set_state(conn, "pending_trash", "")
+            send_telegram(env, "Pending trash cancelled.")
+            continue
+
+        if lower in ("confirm", "/confirm", "yes"):
+            conf_tasks = [
+                t for t in get_open_tasks(conn, chat_id) if t.get("kind") == "confirmation"
+            ]
+            if conf_tasks:
+                log.info("tg cmd chat=%s action=confirm_task id=%s", chat_id, conf_tasks[-1]["id"])
+                send_telegram(env, _execute_confirmation_task(conn, chat_id, conf_tasks[-1]))
+                continue
+
+        if lower in ("cancel", "/cancel", "no"):
+            conf_tasks = [
+                t for t in get_open_tasks(conn, chat_id) if t.get("kind") == "confirmation"
+            ]
+            if conf_tasks:
+                log.info("tg cmd chat=%s action=cancel_task id=%s", chat_id, conf_tasks[-1]["id"])
+                cancel_pending_task(conn, chat_id, int(conf_tasks[-1]["id"]))
+                send_telegram(env, "Pending action cancelled.")
+                continue
+
+        reply = _handle_with_tools(env, conn, body, chat_id)
+        send_telegram(env, reply)
+        set_state(conn, "last_context", f"User: {body}\nBot: {reply[:400]}")
+
+    if offset:
+        set_state(conn, "tg_offset", str(offset))
