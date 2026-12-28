@@ -93,8 +93,14 @@ def plan_tool_call(
     now_local: str = "",
     timezone_name: str = "Asia/Manila",
     open_tasks_text: str = "",
+    gmail_accounts: list[str] | None = None,
 ) -> dict:
     label_list = ", ".join(labels) if labels else "(none discovered)"
+    acct_block = (
+        f"\nConnected Gmail accounts: {', '.join(gmail_accounts)}\n"
+        if gmail_accounts
+        else ""
+    )
     time_block = (
         f"\nCurrent local time: {now_local} ({timezone_name})\n"
         if now_local
@@ -118,18 +124,18 @@ def plan_tool_call(
 
     prompt = f"""You are a personal AI assistant on Telegram (Gmail, ops, memory, and reminders).
 Return ONLY one raw JSON object (no markdown fences).
-{time_block}{tasks_block}{ctx_block}{hist_block}
+{time_block}{acct_block}{tasks_block}{ctx_block}{hist_block}
 Live Gmail labels currently in this mailbox:
 {label_list}
 
 Available tools:
 Gmail & ops:
-- {{"tool": "list_labels"}}
-- {{"tool": "search_mail", "query": "<valid Gmail search query>", "limit": 8}}
-- {{"tool": "read_email", "message_id": "<gmail message id>"}}
-- {{"tool": "summarize_unread"}}
-- {{"tool": "run_triage"}}
-- {{"tool": "preview_trash", "query": "<valid Gmail search query>", "limit": 20}}
+- {{"tool": "list_labels", "account": "<optional account alias>"}}
+- {{"tool": "search_mail", "query": "<valid Gmail search query>", "limit": 8, "account": "<optional account alias or omit for all>"}}
+- {{"tool": "read_email", "message_id": "<gmail message id>", "account": "<account alias shown in search results>"}}
+- {{"tool": "summarize_unread", "account": "<optional account alias or omit for all>"}}
+- {{"tool": "run_triage", "account": "<optional account alias or omit for all>"}}
+- {{"tool": "preview_trash", "query": "<valid Gmail search query>", "limit": 20, "account": "<optional account alias>"}}
 - {{"tool": "check_endpoints"}}
 
 Memory (people & facts):

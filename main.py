@@ -18,7 +18,7 @@ from telegram_client import (
     poll_telegram_commands_sync,
     send_telegram,
 )
-from triage_gmail import run_triage
+from triage_gmail import run_triage_all
 
 
 async def telegram_loop(env: dict[str, str], conn) -> None:
@@ -89,7 +89,7 @@ async def agent_loop() -> None:
     try:
         while True:
             try:
-                stats = await asyncio.to_thread(run_triage, env, conn, call_llm, 5)
+                stats = await asyncio.to_thread(run_triage_all, env, conn, call_llm, 5)
                 alerts = await asyncio.to_thread(check_endpoints_sync, env, conn)
 
                 priority_alerts = stats.get("alerts") or []

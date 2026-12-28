@@ -8,6 +8,7 @@ from db import get_state, set_state
 from gmail_client import (
     execute_pending_trash_sync,
     get_cached_labels,
+    get_gmail_accounts,
     preview_trash_sync,
     read_email_raw,
     search_messages_raw,
@@ -40,7 +41,7 @@ from reminders import (
     list_reminders,
     parse_utc_iso,
 )
-from triage_gmail import run_triage
+from triage_gmail import run_triage, run_triage_all
 from tools.research import search_places_sync
 
 
@@ -68,11 +69,13 @@ def send_telegram(env: dict[str, str], text: str) -> None:
 def format_triage_alerts(alerts: list[dict]) -> str:
     lines = ["New priority email(s):"]
     for item in alerts:
+        acct = str(item.get("account") or "").strip()
+        acct_tag = f"[{acct}] " if acct else ""
         tag = str(item.get("category", "client")).upper()
         sender = str(item.get("from", "?"))[:60]
         subject = str(item.get("subject", "(no subject)"))[:80]
         suffix = " (draft ready)" if item.get("drafted") else ""
-        lines.append(f"- [{tag}] {sender}: {subject}{suffix}")
+        lines.append(f"- {acct_tag}[{tag}] {sender}: {subject}{suffix}")
     return "\n".join(lines)
 
 
@@ -144,6 +147,7 @@ def _handle_with_tools(
     env: dict[str, str], conn: sqlite3.Connection, body: str, chat_id: str
 ) -> str:
     last_ctx = get_state(conn, "last_context")
+    gmail_accounts = [a for a, _ in get_gmail_accounts(env)]
     labels = get_cached_labels(env, conn)
     settings = get_user_settings(conn, chat_id)
     tz_name = str(settings.get("timezone") or "Asia/Manila")
@@ -162,6 +166,7 @@ def _handle_with_tools(
             now_local=now_local,
             timezone_name=tz_name,
             open_tasks_text=open_tasks_text,
+            gmail_accounts=gmail_accounts,
         )
         tool = str(plan.get("tool", "answer")).strip()
         log.info("tg cmd chat=%s step=%s tool=%s", chat_id, step + 1, tool)
@@ -179,10 +184,17 @@ def _handle_with_tools(
             if not q:
                 return "Refused to trash: empty search query."
             limit = int(plan.get("limit") or 20)
-            return preview_trash_sync(env, conn, q, limit=min(max(limit, 1), 20))
+            acct = str(plan.get("account") or "").strip() or None
+            return preview_trash_sync(
+                env, conn, q, limit=min(max(limit, 1), 20), account=acct
+            )
 
         if tool == "run_triage":
-            stats = run_triage(env, conn, call_llm, limit=5)
+            acct = str(plan.get("account") or "").strip() or None
+            if acct and acct.lower() != "all":
+                stats = run_triage(env, conn, call_llm, limit=5, account=acct)
+            else:
+                stats = run_triage_all(env, conn, call_llm, limit=5)
             summary = (
                 f"Triage complete: seen={stats['seen']}, "
                 f"drafts={stats['drafts']}, categories={stats['by_cat']}"
@@ -192,34 +204,45 @@ def _handle_with_tools(
             return summary
 
         if tool == "summarize_unread":
-            return summarize_unread_sync(env, limit=10)
+            acct = str(plan.get("account") or "").strip() or None
+            return summarize_unread_sync(env, limit=10, account=acct)
 
         if tool == "list_labels":
-            labels = get_cached_labels(env, conn, force=True)
+            acct = str(plan.get("account") or "").strip() or None
+            labels = get_cached_labels(env, conn, force=True, account=acct)
             if not labels:
                 return "No Gmail labels found (or failed to fetch)."
-            return "Gmail labels:\n" + "\n".join(f"- {name}" for name in labels)
+            hdr = f"Gmail labels [{acct}]:\n" if acct else "Gmail labels:\n"
+            return hdr + "\n".join(f"- {name}" for name in labels)
 
         if tool == "search_mail":
             q = str(plan.get("query") or body).strip()
             limit = int(plan.get("limit") or 8)
+            acct = str(plan.get("account") or "").strip() or None
             try:
-                res = search_messages_raw(env, q, limit=min(max(limit, 1), 10))
+                res = search_messages_raw(
+                    env, q, limit=min(max(limit, 1), 10), account=acct
+                )
             except Exception as exc:
                 res = f"Search failed: {exc}"
-            history_parts.append(f"Tool search_mail(query={q!r}) result:\n{res}")
+            history_parts.append(
+                f"Tool search_mail(query={q!r}, account={acct!r}) result:\n{res}"
+            )
             continue
 
         if tool == "read_email":
             mid = str(plan.get("message_id") or "").strip()
+            acct = str(plan.get("account") or "").strip() or None
             if not mid:
                 history_parts.append("Tool read_email failed: missing message_id.")
                 continue
             try:
-                res = read_email_raw(env, mid)
+                res = read_email_raw(env, mid, account=acct)
             except Exception as exc:
                 res = f"read_email failed: {exc}"
-            history_parts.append(f"Tool read_email(message_id={mid!r}) result:\n{res}")
+            history_parts.append(
+                f"Tool read_email(message_id={mid!r}, account={acct!r}) result:\n{res}"
+            )
             continue
 
         # --- Memory tools ---
@@ -433,6 +456,7 @@ def _handle_with_tools(
             now_local=now_local,
             timezone_name=tz_name,
             open_tasks_text=open_tasks_text,
+            gmail_accounts=gmail_accounts,
         )
         if final_plan.get("tool") == "answer" and final_plan.get("text"):
             return strip_markdown(str(final_plan["text"]))

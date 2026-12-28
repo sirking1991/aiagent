@@ -9,25 +9,80 @@ import urllib.parse
 import urllib.request
 from pathlib import Path
 
-from config import TOKEN_DEFAULT_PATH, log
+from config import BASE_DIR, TOKEN_DEFAULT_PATH, log
 from db import get_state, set_state
 from llm import PLAIN_TEXT_RULES, call_llm, strip_markdown
 
 GMAIL_BASE = "https://gmail.googleapis.com/gmail/v1/users/me"
 TOKEN_URL = "https://oauth2.googleapis.com/token"
-_TOKEN_LOCK = threading.Lock()
+_LOCKS_GUARD = threading.Lock()
+_TOKEN_LOCKS: dict[str, threading.Lock] = {}
 LABELS_CACHE_KEY = "gmail_labels_cache"
 LABELS_CACHE_TTL_SEC = 600
 
 
+def _get_lock(token_path: Path) -> threading.Lock:
+    key = str(token_path.resolve())
+    with _LOCKS_GUARD:
+        lock = _TOKEN_LOCKS.get(key)
+        if lock is None:
+            lock = threading.Lock()
+            _TOKEN_LOCKS[key] = lock
+        return lock
+
+
 def _token_path(env: dict[str, str]) -> Path:
     configured = env.get("GMAIL_TOKEN_JSON", "").strip()
-    return Path(configured) if configured else TOKEN_DEFAULT_PATH
+    if not configured:
+        return TOKEN_DEFAULT_PATH
+    p = Path(configured)
+    return p if p.is_absolute() else (BASE_DIR / p)
 
 
-def get_access_token(env: dict[str, str]) -> str:
-    with _TOKEN_LOCK:
-        token_path = _token_path(env)
+def get_gmail_accounts(env: dict[str, str]) -> list[tuple[str, Path]]:
+    raw = env.get("GMAIL_ACCOUNTS", "").strip()
+    if not raw:
+        return [("default", _token_path(env))]
+    accounts: list[tuple[str, Path]] = []
+    for entry in raw.split(","):
+        item = entry.strip()
+        if not item:
+            continue
+        if ":" in item:
+            alias, rel = item.split(":", 1)
+            alias = alias.strip().lower()
+            p = Path(rel.strip())
+            path = p if p.is_absolute() else (BASE_DIR / p)
+        else:
+            p = Path(item)
+            path = p if p.is_absolute() else (BASE_DIR / p)
+            alias = path.stem.lower()
+        if alias:
+            accounts.append((alias, path))
+    return accounts or [("default", _token_path(env))]
+
+
+def resolve_account(
+    env: dict[str, str], account: str | None = None
+) -> tuple[str, Path]:
+    accounts = get_gmail_accounts(env)
+    if account:
+        target = account.strip().lower()
+        for alias, path in accounts:
+            if alias == target:
+                return alias, path
+    return accounts[0]
+
+
+def get_access_token(
+    env: dict[str, str],
+    account: str | None = None,
+    token_path: Path | None = None,
+) -> str:
+    if token_path is None:
+        _, token_path = resolve_account(env, account)
+    lock = _get_lock(token_path)
+    with lock:
         tok = json.loads(token_path.read_text(encoding="utf-8"))
         now = int(time.time())
         if tok.get("access_token") and now < int(tok.get("expires_at", 0)) - 60:
@@ -40,7 +95,7 @@ def get_access_token(env: dict[str, str]) -> str:
             fallback = tok.get("access_token") or tok.get("token", "")
             if fallback:
                 return fallback
-            raise RuntimeError("No usable access_token or refresh_token in token.json")
+            raise RuntimeError(f"No usable access_token or refresh_token in {token_path.name}")
 
         body = urllib.parse.urlencode(
             {
@@ -122,8 +177,8 @@ def ensure_label(token: str, name: str, cache: dict[str, str]) -> str:
     return created["id"]
 
 
-def list_labels_live(env: dict[str, str]) -> list[str]:
-    token = get_access_token(env)
+def list_labels_live(env: dict[str, str], account: str | None = None) -> list[str]:
+    token = get_access_token(env, account=account)
     labels = gmail_req("GET", "/labels", token).get("labels", [])
     names = sorted(
         {
@@ -141,11 +196,18 @@ def list_labels_live(env: dict[str, str]) -> list[str]:
 
 
 def get_cached_labels(
-    env: dict[str, str], conn: sqlite3.Connection, force: bool = False
+    env: dict[str, str],
+    conn: sqlite3.Connection,
+    force: bool = False,
+    account: str | None = None,
 ) -> list[str]:
+    alias, _ = resolve_account(env, account)
+    cache_key = (
+        LABELS_CACHE_KEY if alias == "default" else f"{LABELS_CACHE_KEY}:{alias}"
+    )
     now = int(time.time())
     if not force:
-        raw = get_state(conn, LABELS_CACHE_KEY)
+        raw = get_state(conn, cache_key)
         if raw:
             try:
                 cached = json.loads(raw)
@@ -154,45 +216,71 @@ def get_cached_labels(
             except Exception:
                 pass
     try:
-        labels = list_labels_live(env)
-        set_state(conn, LABELS_CACHE_KEY, json.dumps({"ts": now, "labels": labels}))
+        labels = list_labels_live(env, account=alias)
+        set_state(conn, cache_key, json.dumps({"ts": now, "labels": labels}))
         return labels
     except Exception as exc:
-        log.warning("label refresh failed: %s", exc)
+        log.warning("label refresh failed account=%s: %s", alias, exc)
         return []
 
 
-def search_messages_raw(env: dict[str, str], query: str, limit: int = 8) -> str:
+def _target_accounts(
+    env: dict[str, str], account: str | None = None
+) -> list[tuple[str, Path]]:
+    accounts = get_gmail_accounts(env)
+    if not account or account.strip().lower() in ("all", "*"):
+        return accounts
+    target = account.strip().lower()
+    matched = [(a, p) for a, p in accounts if a == target]
+    return matched if matched else accounts
+
+
+def search_messages_raw(
+    env: dict[str, str],
+    query: str,
+    limit: int = 8,
+    account: str | None = None,
+) -> str:
     limit = max(1, min(int(limit), 10))
-    token = get_access_token(env)
+    targets = _target_accounts(env, account)
     q = urllib.parse.quote(query)
-    listing = gmail_req("GET", f"/messages?q={q}&maxResults={limit}", token)
-    msgs = listing.get("messages", [])
-    if not msgs:
+    all_lines: list[str] = []
+
+    for alias, tpath in targets:
+        try:
+            token = get_access_token(env, token_path=tpath)
+            listing = gmail_req("GET", f"/messages?q={q}&maxResults={limit}", token)
+            msgs = listing.get("messages", [])
+            for m in msgs:
+                mid = m["id"]
+                full = gmail_req(
+                    "GET",
+                    f"/messages/{mid}?format=metadata&metadataHeaders=Date&metadataHeaders=From&metadataHeaders=Subject",
+                    token,
+                )
+                hdrs = {
+                    h["name"]: h["value"]
+                    for h in (full.get("payload") or {}).get("headers", [])
+                }
+                snippet = (full.get("snippet") or "")[:300]
+                prefix = f"[{alias}] " if len(targets) > 1 or alias != "default" else ""
+                all_lines.append(
+                    f"- {prefix}id={mid} | [{hdrs.get('Date', '?')}] From: {hdrs.get('From', '?')} | "
+                    f"Subject: {hdrs.get('Subject', '(no subject)')} | Snippet: {snippet}"
+                )
+        except Exception as exc:
+            all_lines.append(f"- [{alias}] Search failed: {exc}")
+
+    if not all_lines:
         return f"No emails matched query: {query}"
-
-    lines = []
-    for m in msgs:
-        mid = m["id"]
-        full = gmail_req(
-            "GET",
-            f"/messages/{mid}?format=metadata&metadataHeaders=Date&metadataHeaders=From&metadataHeaders=Subject",
-            token,
-        )
-        hdrs = {
-            h["name"]: h["value"]
-            for h in (full.get("payload") or {}).get("headers", [])
-        }
-        snippet = (full.get("snippet") or "")[:300]
-        lines.append(
-            f"- id={mid} | [{hdrs.get('Date', '?')}] From: {hdrs.get('From', '?')} | "
-            f"Subject: {hdrs.get('Subject', '(no subject)')} | Snippet: {snippet}"
-        )
-    return "\n".join(lines)
+    return "\n".join(all_lines)
 
 
-def read_email_raw(env: dict[str, str], message_id: str) -> str:
-    token = get_access_token(env)
+def read_email_raw(
+    env: dict[str, str], message_id: str, account: str | None = None
+) -> str:
+    alias, tpath = resolve_account(env, account)
+    token = get_access_token(env, token_path=tpath)
     mid = urllib.parse.quote(message_id.strip(), safe="")
     full = gmail_req("GET", f"/messages/{mid}?format=full", token)
     hdrs = {
@@ -201,6 +289,7 @@ def read_email_raw(env: dict[str, str], message_id: str) -> str:
     }
     body_text = extract_body_text(full.get("payload") or {}) or full.get("snippet", "")
     return (
+        f"account={alias}\n"
         f"id={full.get('id', message_id)}\n"
         f"Date: {hdrs.get('Date', '?')}\n"
         f"From: {hdrs.get('From', '?')}\n"
@@ -209,37 +298,46 @@ def read_email_raw(env: dict[str, str], message_id: str) -> str:
     )
 
 
-def summarize_unread_sync(env: dict[str, str], limit: int = 10) -> str:
+def summarize_unread_sync(
+    env: dict[str, str], limit: int = 10, account: str | None = None
+) -> str:
     limit = max(1, min(int(limit), 10))
+    targets = _target_accounts(env, account)
+    q = urllib.parse.quote("is:unread in:inbox")
+    lines: list[str] = []
+
+    for alias, tpath in targets:
+        try:
+            token = get_access_token(env, token_path=tpath)
+            listing = gmail_req("GET", f"/messages?q={q}&maxResults={limit}", token)
+            msgs = listing.get("messages", [])
+            for m in msgs:
+                msg_id = m["id"]
+                full = gmail_req(
+                    "GET",
+                    f"/messages/{msg_id}?format=metadata&metadataHeaders=From&metadataHeaders=Subject",
+                    token,
+                )
+                headers = {
+                    h["name"]: h["value"]
+                    for h in (full.get("payload") or {}).get("headers", [])
+                }
+                prefix = f"[{alias}] " if len(targets) > 1 or alias != "default" else ""
+                lines.append(
+                    f"- {prefix}From: {headers.get('From', '?')} | "
+                    f"Subject: {headers.get('Subject', '(no subject)')} | "
+                    f"Snippet: {full.get('snippet', '')}"
+                )
+        except Exception as exc:
+            lines.append(f"- [{alias}] Error fetching unread: {exc}")
+
+    if not lines:
+        return "No unread emails in your inbox."
+
     try:
-        token = get_access_token(env)
-        q = urllib.parse.quote("is:unread in:inbox")
-        listing = gmail_req("GET", f"/messages?q={q}&maxResults={limit}", token)
-        msgs = listing.get("messages", [])
-        if not msgs:
-            return "No unread emails in your inbox."
-
-        lines = []
-        for m in msgs:
-            msg_id = m["id"]
-            full = gmail_req(
-                "GET",
-                f"/messages/{msg_id}?format=metadata&metadataHeaders=From&metadataHeaders=Subject",
-                token,
-            )
-            headers = {
-                h["name"]: h["value"]
-                for h in (full.get("payload") or {}).get("headers", [])
-            }
-            lines.append(
-                f"- From: {headers.get('From', '?')} | "
-                f"Subject: {headers.get('Subject', '(no subject)')} | "
-                f"Snippet: {full.get('snippet', '')}"
-            )
-
         prompt = (
             f"{PLAIN_TEXT_RULES}\n\n"
-            "Summarize these unread emails briefly with priority/action items:\n\n"
+            "Summarize these unread emails briefly with priority/action items (keep account tags like [bizwerks] / [personal] if shown):\n\n"
             + "\n".join(lines)
         )
         return strip_markdown(call_llm(env, prompt))
@@ -248,16 +346,21 @@ def summarize_unread_sync(env: dict[str, str], limit: int = 10) -> str:
 
 
 def preview_trash_sync(
-    env: dict[str, str], conn: sqlite3.Connection, query: str, limit: int = 20
+    env: dict[str, str],
+    conn: sqlite3.Connection,
+    query: str,
+    limit: int = 20,
+    account: str | None = None,
 ) -> str:
     limit = max(1, min(int(limit), 20))
+    alias, tpath = resolve_account(env, account)
     try:
-        token = get_access_token(env)
+        token = get_access_token(env, token_path=tpath)
         q = urllib.parse.quote(query)
         listing = gmail_req("GET", f"/messages?q={q}&maxResults={limit}", token)
         msgs = listing.get("messages", [])
         if not msgs:
-            return f"Nothing to trash for query: {query}"
+            return f"Nothing to trash in [{alias}] for query: {query}"
 
         ids: list[str] = []
         preview_lines: list[str] = []
@@ -281,12 +384,17 @@ def preview_trash_sync(
         if len(ids) > 8:
             preview_lines.append(f"...and {len(ids) - 8} more.")
 
-        pending = {"query": query, "ids": ids, "ts": int(time.time())}
+        pending = {
+            "account": alias,
+            "query": query,
+            "ids": ids,
+            "ts": int(time.time()),
+        }
         set_state(conn, "pending_trash", json.dumps(pending))
-        log.info("trash staged query=%r count=%s", query, len(ids))
+        log.info("trash staged account=%s query=%r count=%s", alias, query, len(ids))
 
         return (
-            f"Ready to move {len(ids)} email(s) to Trash (query: {query}):\n"
+            f"Ready to move {len(ids)} email(s) in [{alias}] to Trash (query: {query}):\n"
             + "\n".join(preview_lines)
             + "\n\nReply CONFIRM within 5 minutes to proceed, or CANCEL to abort."
         )
@@ -312,16 +420,23 @@ def execute_pending_trash_sync(
 
     ids = pending.get("ids") or []
     query = pending.get("query", "")
+    alias = pending.get("account") or None
     if not ids:
         return "No emails queued to trash."
 
     try:
-        token = get_access_token(env)
+        resolved_alias, tpath = resolve_account(env, alias)
+        token = get_access_token(env, token_path=tpath)
         trashed = 0
         for msg_id in ids:
             gmail_req("POST", f"/messages/{msg_id}/trash", token, {})
             trashed += 1
-        log.info("trash executed query=%r trashed=%s", query, trashed)
-        return f"Moved {trashed} email(s) to Trash (query: {query})."
+        log.info(
+            "trash executed account=%s query=%r trashed=%s",
+            resolved_alias,
+            query,
+            trashed,
+        )
+        return f"Moved {trashed} email(s) in [{resolved_alias}] to Trash (query: {query})."
     except Exception as exc:
         return f"Trash failed after partial progress: {exc}"

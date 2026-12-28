@@ -4,8 +4,15 @@ import sqlite3
 import urllib.parse
 from email.message import EmailMessage
 
+from config import log
 from db import is_mail_seen, mark_mail_seen
-from gmail_client import ensure_label, get_access_token, gmail_req
+from gmail_client import (
+    ensure_label,
+    get_access_token,
+    get_gmail_accounts,
+    gmail_req,
+    resolve_account,
+)
 
 DRAFT_CATEGORIES = {"urgent", "client"}
 ALERT_CATEGORIES = {"urgent", "client"}
@@ -17,9 +24,12 @@ def run_triage(
     conn: sqlite3.Connection,
     call_llm_fn,
     limit: int = 5,
+    account: str | None = None,
 ) -> dict:
     limit = max(1, min(int(limit), 5))
-    token = get_access_token(env)
+    alias, tpath = resolve_account(env, account)
+    primary_alias = get_gmail_accounts(env)[0][0]
+    token = get_access_token(env, token_path=tpath)
     cache: dict[str, str] = {}
     triaged_id = ensure_label(token, "AI_TRIAGED", cache)
 
@@ -27,11 +37,20 @@ def run_triage(
     msgs = gmail_req(
         "GET", f"/messages?q={q}&maxResults={limit}", token
     ).get("messages", [])
-    stats: dict = {"seen": 0, "drafts": 0, "by_cat": {}, "alerts": []}
+    stats: dict = {
+        "account": alias,
+        "seen": 0,
+        "drafts": 0,
+        "by_cat": {},
+        "alerts": [],
+    }
 
     for m in msgs:
         mid = m["id"]
-        if is_mail_seen(conn, mid):
+        seen_key = f"{alias}:{mid}"
+        if is_mail_seen(conn, seen_key) or (
+            alias == primary_alias and is_mail_seen(conn, mid)
+        ):
             continue
         msg = gmail_req(
             "GET",
@@ -52,7 +71,7 @@ def run_triage(
             (
                 'Return JSON only: {"category":"urgent|client|billing|newsletter|promo|spam",'
                 '"draft_reply":"short plain-text reply or empty"}\n'
-                f"From: {sender}\nSubject: {subject}\nSnippet: {snippet}"
+                f"Account: {alias}\nFrom: {sender}\nSubject: {subject}\nSnippet: {snippet}"
             ),
         )
         cleaned = (
@@ -101,12 +120,13 @@ def run_triage(
             token,
             {"addLabelIds": [triaged_id, cat_id]},
         )
-        mark_mail_seen(conn, mid)
+        mark_mail_seen(conn, seen_key)
         stats["seen"] += 1
         stats["by_cat"][cat] = stats["by_cat"].get(cat, 0) + 1
         if cat in ALERT_CATEGORIES:
             stats["alerts"].append(
                 {
+                    "account": alias,
                     "id": mid,
                     "category": cat,
                     "from": sender,
@@ -116,3 +136,31 @@ def run_triage(
             )
 
     return stats
+
+
+def run_triage_all(
+    env: dict[str, str],
+    conn: sqlite3.Connection,
+    call_llm_fn,
+    limit: int = 5,
+) -> dict:
+    total: dict = {
+        "seen": 0,
+        "drafts": 0,
+        "by_cat": {},
+        "alerts": [],
+        "accounts": {},
+    }
+    for alias, _ in get_gmail_accounts(env):
+        try:
+            st = run_triage(env, conn, call_llm_fn, limit=limit, account=alias)
+            total["seen"] += st["seen"]
+            total["drafts"] += st["drafts"]
+            for cat, cnt in st["by_cat"].items():
+                total["by_cat"][cat] = total["by_cat"].get(cat, 0) + cnt
+            total["alerts"].extend(st["alerts"])
+            total["accounts"][alias] = st["seen"]
+        except Exception as exc:
+            log.warning("triage failed account=%s: %s", alias, exc)
+            total["accounts"][alias] = f"err:{exc}"
+    return total
