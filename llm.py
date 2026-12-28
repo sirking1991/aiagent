@@ -15,7 +15,13 @@ PLAIN_TEXT_RULES = (
 DEFAULT_TIER_MODELS = {
     "fast": "gemini-3.5-flash-lite",
     "balanced": "gemini-3.5-flash",
-    "smart": "gemini-3.6-flash",
+    "smart": "gemini-4-hydrogen",
+}
+
+TIER_FALLBACK_CHAIN = {
+    "smart": ["gemini-4-hydrogen", "gemini-3.6-flash", "gemini-3.5-flash", "gemini-3.5-flash-lite"],
+    "balanced": ["gemini-3.5-flash", "gemini-3.5-flash-lite"],
+    "fast": ["gemini-3.5-flash-lite"],
 }
 
 _SMART_KEYWORDS = (
@@ -134,26 +140,35 @@ def call_llm(
     payload = json.dumps({"contents": [{"parts": parts}]}).encode("utf-8")
 
     selected_ep, selected_model = resolve_endpoint_for_tier(env, tier)
-    sep = "&" if "?" in selected_ep else "?"
-    log.info("llm tier=%s model=%s", tier, selected_model)
-    text, err = _call_endpoint(
-        f"{selected_ep}{sep}key={api_key}",
-        payload,
-        timeout=45 if tier == "smart" else 30,
-        retries=1 if selected_ep != base_endpoint else 3,
-    )
-    if text is not None:
-        return text
+    chain_models = [selected_model] + [
+        m for m in TIER_FALLBACK_CHAIN.get(tier, []) if m != selected_model
+    ]
+    last_err = ""
+    for idx, model_name in enumerate(chain_models):
+        ep = _endpoint_for_model(base_endpoint, model_name)
+        sep = "&" if "?" in ep else "?"
+        timeout = 45 if idx == 0 and tier == "smart" else 30
+        retries = 1 if idx < len(chain_models) - 1 else 2
+        log.info("llm tier=%s model=%s attempt=%s", tier, model_name, idx + 1)
+        text, err = _call_endpoint(
+            f"{ep}{sep}key={api_key}",
+            payload,
+            timeout=timeout,
+            retries=retries,
+        )
+        if text is not None:
+            return text
+        last_err = err
+        if idx < len(chain_models) - 1:
+            log.warning(
+                "llm fallback tier=%s %s -> %s (%s)",
+                tier,
+                model_name,
+                chain_models[idx + 1],
+                err,
+            )
 
-    if selected_ep != base_endpoint:
-        log.warning("llm fallback tier=%s model=%s -> default endpoint (%s)", tier, selected_model, err)
-        sep_fb = "&" if "?" in base_endpoint else "?"
-        fb_text, fb_err = _call_endpoint(f"{base_endpoint}{sep_fb}key={api_key}", payload, timeout=30, retries=2)
-        if fb_text is not None:
-            return fb_text
-        err = fb_err
-
-    return f"[LLM error: {err}]"
+    return f"[LLM error: {last_err}]"
 
 
 def _parse_json_object(raw: str) -> dict | None:
