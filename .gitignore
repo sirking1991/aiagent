@@ -15,3 +15,6 @@ __pycache__/
 # Backups
 *.bak
 backup_pre_*/
+
+token*.json
+token*.json.bak
