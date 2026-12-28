@@ -53,6 +53,12 @@ from reminders import (
     parse_utc_iso,
 )
 from triage_gmail import run_triage, run_triage_all
+from self_update import (
+    list_source_files,
+    propose_branch_update,
+    pull_and_verify_main,
+    read_source_file,
+)
 from tools.research import search_places_sync
 
 
@@ -497,6 +503,56 @@ def _handle_with_tools(
                 res = f"search_places failed: {exc}"
             history_parts.append(f"Tool search_places(query={q!r}) result:\n{res}")
             continue
+
+        # --- Self-update (branch mode + pull updates) ---
+        if tool == "list_source_files":
+            files = list_source_files()
+            history_parts.append(
+                "Tool list_source_files result:\n" + "\n".join(f"- {f}" for f in files)
+            )
+            continue
+
+        if tool == "read_source_file":
+            rel = str(plan.get("path") or "").strip()
+            try:
+                content = read_source_file(rel)
+                history_parts.append(f"Tool read_source_file({rel!r}) result:\n{content}")
+            except Exception as exc:
+                history_parts.append(f"Tool read_source_file({rel!r}) failed: {exc}")
+            continue
+
+        if tool == "propose_code_update":
+            rel = str(plan.get("path") or "").strip()
+            target = str(plan.get("target") or "")
+            replacement = str(plan.get("replacement") or "")
+            summary = str(plan.get("summary") or f"Update {rel}").strip()
+            try:
+                res = propose_branch_update(rel, target, replacement, summary)
+            except Exception as exc:
+                res = {"ok": False, "error": str(exc)}
+            if res.get("ok"):
+                lines = [
+                    f"Proposed update pushed for review (live main untouched):",
+                    f"Branch: {res['branch']}",
+                    f"Commit: {res['commit']}",
+                    f"Checks: {res['verify']}",
+                ]
+                if res.get("compare_url"):
+                    lines.append(f"Review/PR: {res['compare_url']}")
+                if res.get("diff_preview"):
+                    lines.append("Diff:\n" + res["diff_preview"][:1200])
+                return "\n".join(lines)
+            history_parts.append(f"Tool propose_code_update failed: {res.get('error')}")
+            continue
+
+        if tool == "pull_updates":
+            try:
+                res = pull_and_verify_main()
+            except Exception as exc:
+                res = {"ok": False, "error": str(exc)}
+            if res.get("ok"):
+                return str(res.get("message") or "Done.")
+            return f"Pull failed: {res.get('error')}"
 
         return strip_markdown(str(plan.get("text") or f"Unknown action: {tool}"))
 
