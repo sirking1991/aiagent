@@ -43,7 +43,7 @@ def parse_selection_indices(spec: str, max_n: int) -> list[int]:
     normalized = spec.lower()
     normalized = re.sub(r"#", "", normalized)
     normalized = re.sub(r"\b(?:and|&)\b", ",", normalized)
-    normalized = re.sub(r"\bto\b", "-", normalized)
+    normalized = re.sub(r"\s*(?:-|\bto\b)\s*", "-", normalized)
     picked: set[int] = set()
     for part in re.split(r"[,;\s]+", normalized.strip()):
         if not part:
