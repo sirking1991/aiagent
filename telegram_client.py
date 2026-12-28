@@ -1,5 +1,6 @@
 import datetime
 import json
+import re
 import sqlite3
 import subprocess
 import threading
@@ -162,7 +163,85 @@ def format_tasks_status(conn: sqlite3.Connection, chat_id: str) -> str:
     except Exception:
         pass
 
+    lines.append("\nCommands: /canceltask <id> | /reminders | /delreminder <id>")
     return "\n".join(lines).strip()[:4000]
+
+
+def _parse_ids(raw: str) -> list[int]:
+    normalized = re.sub(r"#", "", (raw or "").lower())
+    normalized = re.sub(r"\b(?:and|&)\b", ",", normalized)
+    normalized = re.sub(r"\s*(?:-|\bto\b)\s*", "-", normalized)
+    ids: set[int] = set()
+    for part in re.split(r"[,;\s]+", normalized.strip()):
+        if not part:
+            continue
+        m = re.fullmatch(r"(\d+)-(\d+)", part)
+        if m:
+            a, b = int(m.group(1)), int(m.group(2))
+            if a > b:
+                a, b = b, a
+            for n in range(a, b + 1):
+                if n > 0:
+                    ids.add(n)
+        elif re.fullmatch(r"\d+", part):
+            n = int(part)
+            if n > 0:
+                ids.add(n)
+    return sorted(ids)
+
+
+def format_reminders_list(conn: sqlite3.Connection, chat_id: str) -> str:
+    items = list_reminders(conn, chat_id, status="active", limit=30)
+    if not items:
+        return "No active reminders."
+    lines = ["Active reminders:"]
+    for r in items:
+        lines.append(f"- {_format_reminder_row(r)}")
+    lines.append("\nTo delete: /delreminder <id> (e.g. /delreminder 1 or /delreminder 1,3)")
+    return "\n".join(lines)[:4000]
+
+
+def _cancel_tasks_by_spec(conn: sqlite3.Connection, chat_id: str, spec: str) -> str:
+    if spec.strip().lower() == "trash":
+        if get_state(conn, "pending_trash"):
+            set_state(conn, "pending_trash", "")
+            return "Pending trash cancelled."
+        return "No pending trash action."
+    ids = _parse_ids(spec)
+    if not ids:
+        return "Specify task number(s), e.g. /canceltask 1 or /canceltask trash"
+    cancelled: list[str] = []
+    missing: list[str] = []
+    for tid in ids:
+        if cancel_pending_task(conn, chat_id, tid):
+            cancelled.append(f"#{tid}")
+        else:
+            missing.append(f"#{tid}")
+    parts = []
+    if cancelled:
+        parts.append(f"Cancelled task(s): {', '.join(cancelled)}")
+    if missing:
+        parts.append(f"Not found / not open: {', '.join(missing)}")
+    return "\n".join(parts)
+
+
+def _delete_reminders_by_spec(conn: sqlite3.Connection, chat_id: str, spec: str) -> str:
+    ids = _parse_ids(spec)
+    if not ids:
+        return "Specify reminder number(s), e.g. /delreminder 1 or /delreminder 1-3"
+    deleted: list[str] = []
+    missing: list[str] = []
+    for rid in ids:
+        if cancel_reminder(conn, chat_id, rid):
+            deleted.append(f"#{rid}")
+        else:
+            missing.append(f"#{rid}")
+    parts = []
+    if deleted:
+        parts.append(f"Deleted reminder(s): {', '.join(deleted)}")
+    if missing:
+        parts.append(f"Not found / already cancelled: {', '.join(missing)}")
+    return "\n".join(parts)
 
 
 def send_chat_action(env: dict[str, str], action: str = "typing") -> None:
@@ -775,6 +854,26 @@ def poll_telegram_commands_sync(
         if lower in ("tasks", "/tasks", "activity", "/activity"):
             log.info("tg cmd chat=%s action=tasks", chat_id)
             send_telegram(env, format_tasks_status(conn, chat_id))
+            continue
+
+        if lower in ("reminders", "/reminders"):
+            log.info("tg cmd chat=%s action=reminders", chat_id)
+            send_telegram(env, format_reminders_list(conn, chat_id))
+            continue
+
+        m_ct = re.fullmatch(r"/?(?:canceltask|deltask|cancel task|delete task)\s+(.+)", lower)
+        if m_ct:
+            log.info("tg cmd chat=%s action=cancel_task spec=%r", chat_id, m_ct.group(1))
+            send_telegram(env, _cancel_tasks_by_spec(conn, chat_id, m_ct.group(1)))
+            continue
+
+        m_dr = re.fullmatch(
+            r"/?(?:delreminder|cancelreminder|delete reminder|cancel reminder|remove reminder)\s+(.+)",
+            lower,
+        )
+        if m_dr:
+            log.info("tg cmd chat=%s action=del_reminder spec=%r", chat_id, m_dr.group(1))
+            send_telegram(env, _delete_reminders_by_spec(conn, chat_id, m_dr.group(1)))
             continue
 
         if lower in ("confirm", "/confirm", "yes") and get_state(conn, "pending_trash"):
