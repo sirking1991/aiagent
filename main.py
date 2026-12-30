@@ -1,5 +1,6 @@
 import asyncio
 import datetime
+import fcntl
 import os
 
 from config import BASE_DIR, DB_PATH, load_env, log
@@ -138,6 +139,30 @@ async def agent_loop() -> None:
         reminder_task.cancel()
 
 
+_LOCK_PATH = BASE_DIR / "agent.lock"
+
+
+def _acquire_single_instance_lock():
+    fh = open(_LOCK_PATH, "a+", encoding="utf-8")
+    try:
+        fcntl.flock(fh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        fh.close()
+        return None
+    fh.seek(0)
+    fh.truncate()
+    fh.write(f"{os.getpid()}\n")
+    fh.flush()
+    return fh
+
+
 if __name__ == "__main__":
     os.chdir(BASE_DIR)
-    asyncio.run(agent_loop())
+    _lock_fh = _acquire_single_instance_lock()
+    if _lock_fh is None:
+        log.info("agent already running; exiting duplicate pid=%s", os.getpid())
+        raise SystemExit(0)
+    try:
+        asyncio.run(agent_loop())
+    finally:
+        _lock_fh.close()

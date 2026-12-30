@@ -18,3 +18,5 @@ backup_pre_*/
 
 token*.json
 token*.json.bak
+
+agent.lock

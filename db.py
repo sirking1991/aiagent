@@ -7,7 +7,9 @@ DB_LOCK = threading.Lock()
 
 
 def connect_db(db_path: Path) -> sqlite3.Connection:
-    return sqlite3.connect(db_path, timeout=30.0, check_same_thread=False)
+    conn = sqlite3.connect(db_path, timeout=30.0, check_same_thread=False)
+    conn.execute("PRAGMA busy_timeout = 30000")
+    return conn
 
 
 def init_db(conn: sqlite3.Connection) -> None:
