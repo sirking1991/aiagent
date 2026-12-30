@@ -63,8 +63,8 @@ from self_update import (
     pull_and_verify_main,
     read_source_file,
 )
-from tools.gdrive import list_drive_files, read_drive_file, save_to_drive
-from tools.research import search_places_sync
+from tools.gdrive import list_drive_files, read_drive_file, records_to_csv, save_to_drive
+from tools.research import format_places_plain, places_to_records, search_places_raw
 
 
 _START_TS = time.time()
@@ -710,12 +710,19 @@ def _handle_with_tools(
         if tool == "search_places":
             _progress("Searching Google Places...")
             q = str(plan.get("query") or body).strip()
-            limit = int(plan.get("limit") or 5)
+            limit = min(max(int(plan.get("limit") or 20), 1), 60)
             try:
-                res = search_places_sync(env, q, limit=min(max(limit, 1), 10))
+                raw_places = search_places_raw(env, q, limit=limit)
+                records = places_to_records(raw_places)
+                set_state(
+                    conn,
+                    "last_places_list",
+                    json.dumps({"query": q, "records": records}, ensure_ascii=False),
+                )
+                res = format_places_plain(raw_places, query=q)
             except Exception as exc:
                 res = f"search_places failed: {exc}"
-            history_parts.append(f"Tool search_places(query={q!r}) result:\n{res}")
+            history_parts.append(f"Tool search_places(query={q!r}, limit={limit}) result:\n{res}")
             continue
 
         # --- Google Drive ---
@@ -723,15 +730,39 @@ def _handle_with_tools(
             title = str(plan.get("title") or "AI Agent Note").strip()
             content = str(plan.get("content") or "").strip()
             fmt = str(plan.get("format") or "doc").strip()
+            source = str(plan.get("source") or "").strip().lower()
+            row_count_note = ""
+            if source == "last_places":
+                raw_saved = get_state(conn, "last_places_list")
+                records: list[dict] = []
+                if raw_saved:
+                    try:
+                        records = list((json.loads(raw_saved) or {}).get("records") or [])
+                    except Exception:
+                        records = []
+                if not records:
+                    history_parts.append(
+                        "Tool save_to_drive failed: no saved last_places results yet. Call search_places first."
+                    )
+                    continue
+                if fmt.lower() in ("sheet", "google sheet", "spreadsheet", "csv", "gsheet") or not fmt:
+                    fmt = "sheet"
+                    content = records_to_csv(records)
+                else:
+                    content = "\n".join(
+                        f"{i}. {r.get('name', '')} | {r.get('address', '')} | {r.get('phone', '')} | {r.get('website', '')} | {r.get('maps_url', '')}"
+                        for i, r in enumerate(records, start=1)
+                    )
+                row_count_note = f", {len(records)} row(s)"
             if not content:
                 history_parts.append("Tool save_to_drive failed: content is empty.")
                 continue
             _progress(f"Saving '{title[:40]}' to Google Drive...")
             try:
                 res = save_to_drive(env, title=title, content=content, fmt=fmt)
-                log.info("drive saved name=%r fmt=%s", res.get("name"), res.get("format"))
+                log.info("drive saved name=%r fmt=%s source=%s", res.get("name"), res.get("format"), source or "inline")
                 return (
-                    f"Saved to Google Drive ({res['format']} in '{res['folder']}'):\n"
+                    f"Saved to Google Drive ({res['format']} in '{res['folder']}'{row_count_note}):\n"
                     f"{res['name']}\n"
                     f"{res['url']}"
                 )

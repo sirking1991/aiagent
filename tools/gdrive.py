@@ -1,3 +1,5 @@
+import csv
+import io
 import json
 import urllib.error
 import urllib.parse
@@ -195,3 +197,22 @@ def read_drive_file(
 
     snippet = text_content.strip()[:max_chars]
     return f"Name: {name}\nModified: {mod}\nURL: {link}\n\nContent:\n{snippet}"
+
+
+def records_to_csv(records: list[dict]) -> str:
+    buf = io.StringIO()
+    writer = csv.writer(buf)
+    writer.writerow(["Name", "Rating", "Reviews", "Address", "Phone", "Website", "Google Maps"])
+    for r in records:
+        writer.writerow(
+            [
+                r.get("name", ""),
+                r.get("rating", ""),
+                r.get("reviews", ""),
+                r.get("address", ""),
+                r.get("phone", ""),
+                r.get("website", ""),
+                r.get("maps_url", ""),
+            ]
+        )
+    return buf.getvalue()

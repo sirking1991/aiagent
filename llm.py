@@ -270,10 +270,10 @@ Reminders:
 - {{"tool": "cancel_reminder", "reminder_id": 1}}
 
 Local research (Google Places):
-- {{"tool": "search_places", "query": "<business/place query with location, e.g. dental clinics in Bataan, Philippines>", "limit": 5}}
+- {{"tool": "search_places", "query": "<business/place query with location, e.g. dental clinics in Bataan, Philippines>", "limit": 20}}
 
 Google Drive (full read-only search + saves new files inside "AI Agent" folder):
-- {{"tool": "save_to_drive", "title": "<clear file title>", "content": "<full text content, or valid CSV rows when format is sheet>", "format": "<doc|sheet|txt>"}}
+- {{"tool": "save_to_drive", "title": "<clear file title>", "content": "<full text content, or valid CSV rows when format is sheet (omit if source='last_places')>", "format": "<doc|sheet|txt>", "source": "<optional: 'last_places' to export every saved Google Places result directly with zero truncation>"}}
 - {{"tool": "list_drive_files", "query": "<keyword matching filename or text inside the file>", "limit": 10}}
 - {{"tool": "read_drive_file", "file_id": "<Drive file id from list_drive_files>"}}
 
@@ -294,7 +294,8 @@ Rules:
 - For birthday/gift/occasion reminders where preparation makes sense (e.g. sending flowers), default to lead_days=2 and recurrence="yearly" unless the user specifies otherwise. Mention both the lead-time date and the main date in your final reply.
 - When no time is given for a date reminder, default to 09:00 in the user's timezone.
 - For local businesses, clinics, restaurants, shops, services, addresses, phone numbers, ratings, or places near a location, ALWAYS call search_places first instead of answering from memory. Include the verified names, addresses, phone numbers, and ratings in your reply.
-- When the user says "put that on Google Drive", "save that to Drive", or "save as a Google Sheet", pull the full content from Recent conversation context (or run the lookup tool first if not present) and call save_to_drive (use format="sheet" with clean CSV header+rows for spreadsheets/lists, or format="doc" for notes/documents). Always include the returned Google Drive URL in your reply.
+- When the user asks to save place/business search results (e.g. clinics, restaurants, shops) to Google Drive or a Google Sheet, ALWAYS pass "source": "last_places" to save_to_drive so Python exports EVERY verified row verbatim (NEVER retype or invent rows). If there are no recent Places results yet (or they ask for a new search / more results), call search_places with limit=40 (max 60) first, then call save_to_drive with "source": "last_places" and "format": "sheet".
+- When the user says "put that on Google Drive", "save that to Drive", or "save as a Google Sheet" for non-Places content, pull the full content from Recent conversation context and call save_to_drive. Always include the returned Google Drive URL in your reply.
 - When the user asks for an existing document, proposal, sheet, or file they made (e.g. "give me the proposal I made to Quasha last December"), search BOTH list_drive_files(query="<key name>") AND search_mail if helpful. Call read_drive_file when they want details/summaries from the file, and always include the Drive link.
 - When the user asks to change, fix, or optimize your own code/behavior, NEVER reply with plain text first — ALWAYS call list_source_files or read_source_file first, then propose_code_update with an exact unique target snippet. It tests the patch in a temp dir and pushes a self-update/* branch to GitHub for review without modifying live main. Return the branch name and GitHub compare URL clearly.
 - When the user says "pull updates" or "update yourself from GitHub" after merging, call pull_updates.
