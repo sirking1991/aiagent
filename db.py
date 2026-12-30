@@ -35,6 +35,7 @@ def init_db(conn: sqlite3.Connection) -> None:
                 timezone TEXT NOT NULL DEFAULT 'Asia/Manila',
                 default_hour INTEGER NOT NULL DEFAULT 9,
                 default_minute INTEGER NOT NULL DEFAULT 0,
+                allowed_tg_accounts_json TEXT NOT NULL DEFAULT '[]',
                 updated_at TEXT NOT NULL
             );
 
@@ -105,6 +106,15 @@ def init_db(conn: sqlite3.Connection) -> None:
                 ON reminders(status, next_due_at, next_lead_at);
             """
         )
+        user_settings_cols = {
+            row[1]
+            for row in conn.execute("PRAGMA table_info(user_settings)").fetchall()
+        }
+        if "allowed_tg_accounts_json" not in user_settings_cols:
+            conn.execute(
+                "ALTER TABLE user_settings "
+                "ADD COLUMN allowed_tg_accounts_json TEXT NOT NULL DEFAULT '[]'"
+            )
         conn.commit()
 
 

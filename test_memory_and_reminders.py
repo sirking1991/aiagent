@@ -5,16 +5,19 @@ Run on Termux with:
 """
 
 from datetime import datetime, timedelta, timezone
+import io
 import json
 import os
 import sqlite3
 import tempfile
 import unittest
+from unittest.mock import patch
 
 import db
 import memory_store
 import pending_tasks
 import reminders
+import telegram_client
 
 
 USER_ID = "user-123"
@@ -539,6 +542,275 @@ class TestCilaTwoTurnWorkflow(unittest.TestCase):
             self.assertIsNotNone(rem["next_lead_at"])
         finally:
             conn.close()
+
+
+class TestTelegramPreferencesAndLogging(unittest.TestCase):
+    def setUp(self):
+        self.conn = _make_memory_conn()
+        telegram_client._CHAT_SESSIONS.clear()
+
+    def tearDown(self):
+        telegram_client._CHAT_SESSIONS.clear()
+        self.conn.close()
+
+    def test_init_db_migrates_legacy_user_settings_table(self):
+        conn = sqlite3.connect(":memory:", check_same_thread=False)
+        conn.executescript(
+            """
+            CREATE TABLE user_settings (
+                user_id TEXT PRIMARY KEY,
+                timezone TEXT NOT NULL DEFAULT 'Asia/Manila',
+                default_hour INTEGER NOT NULL DEFAULT 9,
+                default_minute INTEGER NOT NULL DEFAULT 0,
+                updated_at TEXT NOT NULL
+            );
+            INSERT INTO user_settings (user_id, timezone, default_hour, default_minute, updated_at)
+            VALUES ('111111', 'UTC', 7, 30, '2026-12-30T00:00:00Z');
+            """
+        )
+        db.init_db(conn)
+        cols = {row[1] for row in conn.execute("PRAGMA table_info(user_settings)").fetchall()}
+        self.assertIn("allowed_tg_accounts_json", cols)
+        settings = memory_store.get_user_settings(conn, "111111")
+        self.assertEqual(settings["timezone"], "UTC")
+        self.assertEqual(settings["default_hour"], 7)
+        self.assertEqual(settings["default_minute"], 30)
+        self.assertEqual(settings["allowed_tg_accounts"], [])
+        conn.close()
+
+    def test_allowed_tg_accounts_preferences_lifecycle(self):
+        memory_store.set_user_settings(self.conn, "1001", timezone="Asia/Tokyo", default_hour=8)
+        accounts = memory_store.ensure_primary_tg_account(self.conn, "1001")
+        self.assertEqual(accounts, ["1001"])
+
+        norm_id, updated, added = memory_store.add_allowed_tg_account(self.conn, "1001", " 2002 ")
+        self.assertTrue(added)
+        self.assertEqual(norm_id, "2002")
+        self.assertEqual(updated, ["1001", "2002"])
+
+        norm_user, updated2, added2 = memory_store.add_allowed_tg_account(self.conn, "1001", "https://t.me/Alt_User")
+        self.assertTrue(added2)
+        self.assertEqual(norm_user, "@alt_user")
+        self.assertEqual(updated2, ["1001", "2002", "@alt_user"])
+
+        # Duplicate add preserves existing settings & returns added=False
+        _, updated_dup, added_dup = memory_store.add_allowed_tg_account(self.conn, "1001", "alt_user")
+        self.assertFalse(added_dup)
+        self.assertEqual(updated_dup, ["1001", "2002", "@alt_user"])
+
+        prefs = memory_store.get_user_settings(self.conn, "1001")
+        self.assertEqual(prefs["timezone"], "Asia/Tokyo")
+        self.assertEqual(prefs["default_hour"], 8)
+        self.assertEqual(prefs["allowed_tg_accounts"], ["1001", "2002", "@alt_user"])
+
+        self.assertTrue(memory_store.is_tg_sender_allowed(self.conn, "1001", "1001"))
+        self.assertTrue(memory_store.is_tg_sender_allowed(self.conn, "1001", "2002", chat_type="private"))
+        self.assertTrue(memory_store.is_tg_sender_allowed(self.conn, "1001", "9999", chat_type="private", username="ALT_USER"))
+        # Username match should not authorize a non-private group chat
+        self.assertFalse(memory_store.is_tg_sender_allowed(self.conn, "1001", "-100999", chat_type="group", username="alt_user"))
+        self.assertFalse(memory_store.is_tg_sender_allowed(self.conn, "1001", "3003", chat_type="private", username="stranger"))
+
+        # Primary account cannot be removed
+        with self.assertRaises(ValueError):
+            memory_store.remove_allowed_tg_account(self.conn, "1001", "1001")
+
+        _, after_remove, removed = memory_store.remove_allowed_tg_account(self.conn, "1001", "2002")
+        self.assertTrue(removed)
+        self.assertEqual(after_remove, ["1001", "@alt_user"])
+
+        for bad in ("", "0", "not valid!", "*"):
+            with self.subTest(bad=bad):
+                with self.assertRaises(ValueError):
+                    memory_store.normalize_tg_account(bad)
+
+    def _poll_updates(self, env, updates, sent_messages, llm_plans=None):
+        class FakeResp:
+            def __init__(self, payload):
+                self._data = json.dumps(payload).encode("utf-8")
+
+            def read(self):
+                return self._data
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *args):
+                return False
+
+        def fake_urlopen(req, timeout=15):
+            url = req.full_url if hasattr(req, "full_url") else str(req)
+            if "/getUpdates" in url:
+                return FakeResp({"ok": True, "result": updates})
+            if "/sendMessage" in url:
+                body = json.loads(req.data.decode("utf-8"))
+                sent_messages.append((str(body["chat_id"]), body["text"]))
+                return FakeResp({"ok": True, "result": {"message_id": len(sent_messages)}})
+            if "/sendChatAction" in url:
+                return FakeResp({"ok": True, "result": True})
+            raise AssertionError(f"Unexpected URL: {url}")
+
+        plan_iter = iter(llm_plans or [])
+
+        def fake_plan(*args, **kwargs):
+            return next(plan_iter, {"tool": "answer", "text": "Hello from agent."})
+
+        with (
+            patch.object(telegram_client.urllib.request, "urlopen", side_effect=fake_urlopen),
+            patch.object(telegram_client, "get_gmail_accounts", return_value=[]),
+            patch.object(telegram_client, "get_cached_labels", return_value=[]),
+            patch.object(telegram_client, "plan_tool_call", side_effect=fake_plan),
+        ):
+            telegram_client.poll_telegram_commands_sync(env, self.conn)
+
+    def test_poll_allow_command_reply_routing_and_session_logging(self):
+        env = {"TELEGRAM_BOT_TOKEN": "123:test", "TELEGRAM_CHAT_ID": "1001"}
+        sent: list[tuple[str, str]] = []
+        log_buf = io.StringIO()
+        import logging
+
+        handler = logging.StreamHandler(log_buf)
+        telegram_client.log.addHandler(handler)
+        try:
+            # 1. Unauthorized second account is ignored and recorded
+            self._poll_updates(
+                env,
+                [
+                    {
+                        "update_id": 1,
+                        "message": {
+                            "chat": {"id": 2002, "type": "private", "username": "alt_acct"},
+                            "from": {"id": 2002, "first_name": "Alt", "username": "alt_acct"},
+                            "text": "hi bot",
+                        },
+                    }
+                ],
+                sent,
+            )
+            self.assertEqual(sent, [])
+            self.assertIn("tg ignored chat=2002 user=@alt_acct", log_buf.getvalue())
+
+            # 2. Primary owner checks /tgaccounts and allows 2002 via /allowtg
+            self._poll_updates(
+                env,
+                [
+                    {
+                        "update_id": 2,
+                        "message": {
+                            "chat": {"id": 1001, "type": "private", "username": "owner"},
+                            "from": {"id": 1001, "first_name": "Owner", "username": "owner"},
+                            "text": "/tgaccounts",
+                        },
+                    },
+                    {
+                        "update_id": 3,
+                        "message": {
+                            "chat": {"id": 1001, "type": "private", "username": "owner"},
+                            "from": {"id": 1001, "first_name": "Owner", "username": "owner"},
+                            "text": "/allowtg 2002",
+                        },
+                    },
+                ],
+                sent,
+            )
+            self.assertEqual(len(sent), 2)
+            self.assertEqual(sent[0][0], "1001")
+            self.assertIn("/allowtg 2002", sent[0][1])
+            self.assertEqual(sent[1][0], "1001")
+            self.assertIn("2002", sent[1][1])
+            self.assertEqual(memory_store.get_allowed_tg_accounts(self.conn, "1001"), ["1001", "2002"])
+
+            # 3. Secondary allowed account chats and gets reply to its own chat_id (2002)
+            sent.clear()
+            self._poll_updates(
+                env,
+                [
+                    {
+                        "update_id": 4,
+                        "message": {
+                            "chat": {"id": 2002, "type": "private", "username": "alt_acct"},
+                            "from": {"id": 2002, "first_name": "Alt", "username": "alt_acct"},
+                            "text": "hello from second account",
+                        },
+                    },
+                    {
+                        "update_id": 5,
+                        "message": {
+                            "chat": {"id": 2002, "type": "private", "username": "alt_acct"},
+                            "from": {"id": 2002, "first_name": "Alt", "username": "alt_acct"},
+                            "text": "/allowtg 9999",
+                        },
+                    },
+                ],
+                sent,
+                llm_plans=[{"tool": "answer", "text": "Hi Alt!"}],
+            )
+            self.assertEqual(sent[0], ("2002", "Hi Alt!"))
+            self.assertEqual(sent[1][0], "2002")
+            self.assertIn("Only the primary Telegram owner", sent[1][1])
+            self.assertEqual(memory_store.get_allowed_tg_accounts(self.conn, "1001"), ["1001", "2002"])
+            self.assertIn("hello from second account", db.get_state(self.conn, "last_context:2002"))
+            self.assertEqual(db.get_state(self.conn, "last_context"), "")
+
+            # 4. Natural-language allow via LLM tool works for owner, and /removetg revokes 2002
+            sent.clear()
+            self._poll_updates(
+                env,
+                [
+                    {
+                        "update_id": 6,
+                        "message": {
+                            "chat": {"id": 1001, "type": "private", "username": "owner"},
+                            "from": {"id": 1001, "first_name": "Owner", "username": "owner"},
+                            "text": "Allow tg account @third_user",
+                        },
+                    },
+                    {
+                        "update_id": 7,
+                        "message": {
+                            "chat": {"id": 1001, "type": "private", "username": "owner"},
+                            "from": {"id": 1001, "first_name": "Owner", "username": "owner"},
+                            "text": "/removetg 2002",
+                        },
+                    },
+                ],
+                sent,
+                llm_plans=[
+                    {"tool": "allow_tg_account", "account": "@third_user"},
+                    {"tool": "answer", "text": "Added @third_user to preferences."},
+                ],
+            )
+            self.assertEqual(sent[0], ("1001", "Added @third_user to preferences."))
+            self.assertEqual(
+                memory_store.get_allowed_tg_accounts(self.conn, "1001"),
+                ["1001", "@third_user"],
+            )
+
+            # 5. Revoked 2002 is blocked again
+            sent.clear()
+            self._poll_updates(
+                env,
+                [
+                    {
+                        "update_id": 8,
+                        "message": {
+                            "chat": {"id": 2002, "type": "private", "username": "alt_acct"},
+                            "from": {"id": 2002, "first_name": "Alt", "username": "alt_acct"},
+                            "text": "am I still allowed?",
+                        },
+                    }
+                ],
+                sent,
+            )
+            self.assertEqual(sent, [])
+
+            logs = log_buf.getvalue()
+            self.assertIn("tg session start session=", logs)
+            self.assertIn("tg in session=", logs)
+            self.assertIn("tg out session=", logs)
+            self.assertIn("hello from second account", logs)
+            self.assertIn("Hi Alt!", logs)
+        finally:
+            telegram_client.log.removeHandler(handler)
 
 
 if __name__ == "__main__":

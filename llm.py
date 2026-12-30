@@ -258,6 +258,12 @@ Memory (people & facts):
 - {{"tool": "delete_person", "person_id": 1}}
 - {{"tool": "delete_fact", "fact_id": 1}}
 
+Preferences & Telegram access:
+- {{"tool": "get_preferences"}}
+- {{"tool": "update_preferences", "timezone": "<optional IANA timezone>", "default_hour": 9, "default_minute": 0}}
+- {{"tool": "allow_tg_account", "account": "<numeric Telegram chat/user ID or @username>"}}
+- {{"tool": "remove_tg_account", "account": "<numeric Telegram chat/user ID or @username>"}}
+
 Pending tasks (clarification queue):
 - {{"tool": "create_pending_task", "kind": "clarification", "original_request": "<user request>", "intent": "<e.g. create_reminder>", "collected": {{}}, "missing": ["<field1>", "<field2>"], "question_asked": "<concise question>"}}
 - {{"tool": "update_pending_task", "task_id": 1, "collected_patch": {{}}, "remaining_missing": ["<field>"]}}
@@ -304,6 +310,8 @@ Rules:
 - If the user pastes specific email subjects/senders to trash instead of just numbers, use preview_trash with a matching Gmail query rather than assuming the pasted list matches last_email_list.
 - When presenting emails from search_mail, ALWAYS keep their exact numbers (1., 2., 3., ...) and account tags ([bizwerks], [personal], [clinix], [revex]) so the user can refer to them by number.
 - For delete_person / delete_fact, call the tool directly (Python enforces a confirmation prompt automatically).
+- When the user asks to allow/whitelist or remove/revoke a Telegram account (or asks which Telegram accounts are allowed or who just tried messaging), use get_preferences, allow_tg_account, or remove_tg_account (only the primary owner account can modify allowed Telegram accounts).
+- When the user asks to view or change reminder/timezone preferences, use get_preferences or update_preferences.
 - If the user refers to "it", "that", or "them", resolve using Recent conversation context.
 - Never invent email IDs, people, birthdays, or reminder IDs.
 - If tool results already answer the user's question, return {{"tool": "answer", "text": "..."}}.

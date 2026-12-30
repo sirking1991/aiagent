@@ -137,10 +137,16 @@ def synthesize_speech_ogg(env: dict[str, str], text: str) -> bytes:
     return base64.b64decode(b64)
 
 
-def send_telegram_voice(env: dict[str, str], ogg_bytes: bytes, caption: str = "") -> None:
+def send_telegram_voice(
+    env: dict[str, str],
+    ogg_bytes: bytes,
+    caption: str = "",
+    chat_id: str | None = None,
+    session_id: str | None = None,
+) -> None:
     token = env.get("TELEGRAM_BOT_TOKEN", "").strip()
-    chat_id = env.get("TELEGRAM_CHAT_ID", "").strip()
-    if not token or not chat_id or not ogg_bytes:
+    target_chat = (chat_id or env.get("TELEGRAM_CHAT_ID", "")).strip()
+    if not token or not target_chat or not ogg_bytes:
         return
     boundary = f"----agentboundary{uuid.uuid4().hex}"
     chunks: list[bytes] = []
@@ -154,7 +160,7 @@ def send_telegram_voice(env: dict[str, str], ogg_bytes: bytes, caption: str = ""
             ).encode("utf-8")
         )
 
-    _add_field("chat_id", str(int(chat_id)))
+    _add_field("chat_id", str(int(target_chat)))
     if caption:
         _add_field("caption", caption[:1000])
 
@@ -177,5 +183,13 @@ def send_telegram_voice(env: dict[str, str], ogg_bytes: bytes, caption: str = ""
     try:
         with urllib.request.urlopen(req, timeout=30) as resp:
             resp.read()
+        cap_preview = " ".join((caption or "").split())[:120]
+        log.info(
+            "tg out_voice session=%s chat=%s bytes=%s caption=%r",
+            session_id or "-",
+            target_chat,
+            len(ogg_bytes),
+            cap_preview,
+        )
     except Exception as exc:
         log.warning("tg sendVoice failed: %s", exc)

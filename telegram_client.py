@@ -31,13 +31,19 @@ from media import (
     synthesize_speech_ogg,
 )
 from memory_store import (
+    add_allowed_tg_account,
     delete_fact,
     delete_person,
+    ensure_primary_tg_account,
+    get_allowed_tg_accounts,
     get_user_settings,
+    is_tg_sender_allowed,
     list_people,
     lookup_person,
+    remove_allowed_tg_account,
     save_fact,
     search_facts,
+    set_user_settings,
     upsert_person,
 )
 from monitor import check_endpoints_sync
@@ -70,6 +76,89 @@ from tools.research import format_places_plain, places_to_records, search_places
 _START_TS = time.time()
 _ACTIVE_LOCK = threading.Lock()
 _ACTIVE_TASK: str = ""
+_SESSION_TIMEOUT_SEC = 1800
+_CHAT_SESSIONS: dict[str, tuple[str, float]] = {}
+_RECENT_IGNORED_TG_KEY = "recent_ignored_tg"
+
+
+def _log_preview(text: str, limit: int = 240) -> str:
+    """Collapse whitespace so log lines stay single-line and bounded."""
+    collapsed = " ".join((text or "").split())
+    if len(collapsed) <= limit:
+        return collapsed
+    return collapsed[: limit - 3] + "..."
+
+
+def _last_context_key(primary_chat_id: str, chat_id: str) -> str:
+    return "last_context" if chat_id == primary_chat_id else f"last_context:{chat_id}"
+
+
+def _get_or_start_chat_session(
+    chat_id: str,
+    user_label: str = "-",
+    role: str = "owner",
+    now_ts: float | None = None,
+) -> str:
+    """Return an active session ID for chat_id, starting a new one after inactivity."""
+    now = time.time() if now_ts is None else now_ts
+    with _ACTIVE_LOCK:
+        existing = _CHAT_SESSIONS.get(chat_id)
+        if existing and (now - existing[1]) <= _SESSION_TIMEOUT_SEC:
+            session_id = existing[0]
+            _CHAT_SESSIONS[chat_id] = (session_id, now)
+            return session_id
+        stamp = datetime.datetime.now(get_tz("Asia/Manila")).strftime("%Y%m%d-%H%M%S")
+        tail = chat_id[-4:] if len(chat_id) >= 4 else chat_id
+        session_id = f"{stamp}-{tail}"
+        _CHAT_SESSIONS[chat_id] = (session_id, now)
+    log.info(
+        "tg session start session=%s chat=%s user=%s role=%s",
+        session_id,
+        chat_id,
+        user_label,
+        role,
+    )
+    return session_id
+
+
+def _load_recent_ignored_tg(conn: sqlite3.Connection) -> list[dict]:
+    raw = get_state(conn, _RECENT_IGNORED_TG_KEY)
+    if not raw:
+        return []
+    try:
+        items = json.loads(raw)
+        return [i for i in items if isinstance(i, dict)] if isinstance(items, list) else []
+    except Exception:
+        return []
+
+
+def _record_ignored_tg(
+    conn: sqlite3.Connection, chat_id: str, username: str, display_name: str
+) -> None:
+    items = [i for i in _load_recent_ignored_tg(conn) if str(i.get("chat_id", "")) != chat_id]
+    entry = {
+        "chat_id": chat_id,
+        "username": f"@{username.lstrip('@').lower()}" if username else "",
+        "name": display_name or "",
+        "seen_at": datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+    }
+    items.insert(0, entry)
+    set_state(conn, _RECENT_IGNORED_TG_KEY, json.dumps(items[:5], ensure_ascii=False))
+
+
+def _clear_ignored_tg(conn: sqlite3.Connection, account: str) -> None:
+    items = _load_recent_ignored_tg(conn)
+    if not items:
+        return
+    clean = account.strip().lower()
+    kept = [
+        i
+        for i in items
+        if str(i.get("chat_id", "")).lower() != clean
+        and str(i.get("username", "")).lower() != clean
+    ]
+    if len(kept) != len(items):
+        set_state(conn, _RECENT_IGNORED_TG_KEY, json.dumps(kept, ensure_ascii=False))
 
 
 def _set_active_task(label: str) -> None:
@@ -94,7 +183,9 @@ def _format_uptime(seconds: float) -> str:
     return f"{s}s"
 
 
-def format_tasks_status(conn: sqlite3.Connection, chat_id: str) -> str:
+def format_tasks_status(
+    conn: sqlite3.Connection, chat_id: str, is_owner: bool = True
+) -> str:
     import os
 
     uptime = _format_uptime(time.time() - _START_TS)
@@ -105,8 +196,8 @@ def format_tasks_status(conn: sqlite3.Connection, chat_id: str) -> str:
         "",
     ]
 
-    # Pending trash
-    pending_trash_raw = get_state(conn, "pending_trash")
+    # Pending trash (owner-only global queue)
+    pending_trash_raw = get_state(conn, "pending_trash") if is_owner else ""
     open_tasks = get_open_tasks(conn, chat_id)
     if pending_trash_raw or open_tasks:
         lines.append("Waiting on you:")
@@ -164,7 +255,10 @@ def format_tasks_status(conn: sqlite3.Connection, chat_id: str) -> str:
     except Exception:
         pass
 
-    lines.append("\nCommands: /canceltask <id> | /reminders | /delreminder <id>")
+    footer = "Commands: /canceltask <id> | /reminders | /delreminder <id>"
+    if is_owner:
+        footer += " | /tgaccounts"
+    lines.append("\n" + footer)
     return "\n".join(lines).strip()[:4000]
 
 
@@ -245,12 +339,102 @@ def _delete_reminders_by_spec(conn: sqlite3.Connection, chat_id: str, spec: str)
     return "\n".join(parts)
 
 
-def send_chat_action(env: dict[str, str], action: str = "typing") -> None:
+def format_tg_accounts_status(conn: sqlite3.Connection, primary_chat_id: str) -> str:
+    """Format stored preferences and allowed Telegram accounts for the primary owner."""
+    ensure_primary_tg_account(conn, primary_chat_id)
+    settings = get_user_settings(conn, primary_chat_id)
+    accounts = get_allowed_tg_accounts(conn, primary_chat_id)
+    lines = [
+        "Preferences & Telegram Access:",
+        f"- Timezone: {settings.get('timezone', 'Asia/Manila')}",
+        f"- Default reminder time: {int(settings.get('default_hour', 9)):02d}:{int(settings.get('default_minute', 0)):02d}",
+        "",
+        "Allowed Telegram accounts:",
+    ]
+    for acct in accounts:
+        suffix = " (primary)" if acct == primary_chat_id else ""
+        lines.append(f"- {acct}{suffix}")
+
+    ignored = [
+        i
+        for i in _load_recent_ignored_tg(conn)
+        if str(i.get("chat_id", "")) not in accounts
+        and (not i.get("username") or str(i["username"]).lower() not in accounts)
+    ]
+    if ignored:
+        lines.append("")
+        lines.append("Recent unapproved Telegram account(s) that messaged the bot:")
+        for item in ignored:
+            cid = item.get("chat_id", "?")
+            label_parts = [p for p in [item.get("name"), item.get("username")] if p]
+            label = f" ({', '.join(label_parts)})" if label_parts else ""
+            lines.append(f"- {cid}{label} -> /allowtg {cid}")
+
+    lines.append("\nCommands: /allowtg <id or @username> | /removetg <id or @username>")
+    return "\n".join(lines)[:4000]
+
+
+def _handle_allow_tg_cmd(
+    conn: sqlite3.Connection, primary_chat_id: str, spec: str, is_owner: bool
+) -> str:
+    if not is_owner:
+        return "Only the primary Telegram owner account can manage allowed Telegram accounts."
+    cleaned = (spec or "").strip()
+    if not cleaned:
+        lines = ["Specify a Telegram chat/user ID or @username, e.g. /allowtg 123456789 or /allowtg @alice"]
+        ignored = _load_recent_ignored_tg(conn)
+        if ignored:
+            lines.append("\nRecent unapproved sender(s):")
+            for item in ignored[:3]:
+                cid = item.get("chat_id", "?")
+                uname = item.get("username") or item.get("name") or ""
+                lines.append(f"- {cid}" + (f" ({uname})" if uname else ""))
+        return "\n".join(lines)
+    try:
+        normalized, accounts, added = add_allowed_tg_account(conn, primary_chat_id, cleaned)
+    except ValueError as exc:
+        return str(exc)
+    _clear_ignored_tg(conn, normalized)
+    if added:
+        log.info("tg allowlist added account=%s owner=%s", normalized, primary_chat_id)
+        header = f"Allowed Telegram account saved in preferences: {normalized}"
+    else:
+        header = f"Telegram account already allowed in preferences: {normalized}"
+    return header + "\nAllowed accounts: " + ", ".join(accounts)
+
+
+def _handle_remove_tg_cmd(
+    conn: sqlite3.Connection, primary_chat_id: str, spec: str, is_owner: bool
+) -> str:
+    if not is_owner:
+        return "Only the primary Telegram owner account can manage allowed Telegram accounts."
+    cleaned = (spec or "").strip()
+    if not cleaned:
+        accounts = get_allowed_tg_accounts(conn, primary_chat_id)
+        extras = [a for a in accounts if a != primary_chat_id]
+        if not extras:
+            return "No additional Telegram accounts are currently allowed."
+        return "Specify which account to remove, e.g. /removetg " + extras[0]
+    try:
+        normalized, accounts, removed = remove_allowed_tg_account(conn, primary_chat_id, cleaned)
+    except ValueError as exc:
+        return str(exc)
+    if removed:
+        log.info("tg allowlist removed account=%s owner=%s", normalized, primary_chat_id)
+        header = f"Removed Telegram account from preferences: {normalized}"
+    else:
+        header = f"Telegram account was not in preferences: {normalized}"
+    return header + "\nAllowed accounts: " + ", ".join(accounts)
+
+
+def send_chat_action(
+    env: dict[str, str], action: str = "typing", chat_id: str | None = None
+) -> None:
     token = env.get("TELEGRAM_BOT_TOKEN", "").strip()
-    chat_id = env.get("TELEGRAM_CHAT_ID", "").strip()
-    if not token or not chat_id:
+    target_chat = (chat_id or env.get("TELEGRAM_CHAT_ID", "")).strip()
+    if not token or not target_chat:
         return
-    payload = json.dumps({"chat_id": int(chat_id), "action": action}).encode("utf-8")
+    payload = json.dumps({"chat_id": int(target_chat), "action": action}).encode("utf-8")
     req = urllib.request.Request(
         f"https://api.telegram.org/bot{token}/sendChatAction",
         data=payload,
@@ -264,13 +448,18 @@ def send_chat_action(env: dict[str, str], action: str = "typing") -> None:
         pass
 
 
-def send_telegram(env: dict[str, str], text: str) -> None:
+def send_telegram(
+    env: dict[str, str],
+    text: str,
+    chat_id: str | None = None,
+    session_id: str | None = None,
+) -> None:
     token = env.get("TELEGRAM_BOT_TOKEN", "").strip()
-    chat_id = env.get("TELEGRAM_CHAT_ID", "").strip()
-    if not token or not chat_id:
+    target_chat = (chat_id or env.get("TELEGRAM_CHAT_ID", "")).strip()
+    if not token or not target_chat:
         return
     payload = json.dumps(
-        {"chat_id": int(chat_id), "text": text[:4000]}
+        {"chat_id": int(target_chat), "text": text[:4000]}
     ).encode("utf-8")
     req = urllib.request.Request(
         f"https://api.telegram.org/bot{token}/sendMessage",
@@ -281,6 +470,12 @@ def send_telegram(env: dict[str, str], text: str) -> None:
     try:
         with urllib.request.urlopen(req, timeout=20) as resp:
             resp.read()
+        log.info(
+            "tg out session=%s chat=%s text=%r",
+            session_id or "-",
+            target_chat,
+            _log_preview(text),
+        )
     except Exception as exc:
         log.warning("tg send failed: %s", exc)
 
@@ -383,8 +578,11 @@ def _handle_with_tools(
     body: str,
     chat_id: str,
     media_parts: list[dict] | None = None,
+    session_id: str | None = None,
 ) -> str:
-    last_ctx = get_state(conn, "last_context")
+    primary_chat_id = env.get("TELEGRAM_CHAT_ID", "").strip()
+    is_owner = chat_id == primary_chat_id
+    last_ctx = get_state(conn, _last_context_key(primary_chat_id, chat_id))
     gmail_accounts = [a for a, _ in get_gmail_accounts(env)]
     labels = get_cached_labels(env, conn)
     settings = get_user_settings(conn, chat_id)
@@ -393,15 +591,15 @@ def _handle_with_tools(
     open_tasks = get_open_tasks(conn, chat_id)
     open_tasks_text = format_open_tasks_for_prompt(open_tasks)
     history_parts: list[str] = []
-    send_chat_action(env, "typing")
+    send_chat_action(env, "typing", chat_id=chat_id)
     sent_status: set[str] = set()
 
     def _progress(msg_text: str) -> None:
         _set_active_task(msg_text)
         if msg_text not in sent_status:
             sent_status.add(msg_text)
-            send_telegram(env, msg_text)
-        send_chat_action(env, "typing")
+            send_telegram(env, msg_text, chat_id=chat_id, session_id=session_id)
+        send_chat_action(env, "typing", chat_id=chat_id)
 
     for step in range(4):
         plan = plan_tool_call(
@@ -417,7 +615,7 @@ def _handle_with_tools(
             media_parts=media_parts if step == 0 else None,
         )
         tool = str(plan.get("tool", "answer")).strip()
-        log.info("tg cmd chat=%s step=%s tool=%s", chat_id, step + 1, tool)
+        log.info("tg cmd session=%s chat=%s step=%s tool=%s", session_id or "-", chat_id, step + 1, tool)
 
         if tool == "answer":
             return strip_markdown(str(plan.get("text") or "Done."))
@@ -606,6 +804,58 @@ def _handle_with_tools(
                 collected={"fact_id": fid},
                 summary=f"Ready to delete fact #{fid} from memory.",
             )
+
+        # --- Preferences & Telegram access tools ---
+        if tool == "get_preferences":
+            prefs = get_user_settings(conn, chat_id)
+            out: dict = {
+                "timezone": prefs.get("timezone"),
+                "default_hour": prefs.get("default_hour"),
+                "default_minute": prefs.get("default_minute"),
+            }
+            if is_owner:
+                ensure_primary_tg_account(conn, primary_chat_id)
+                out["primary_tg_chat_id"] = primary_chat_id
+                out["allowed_tg_accounts"] = get_allowed_tg_accounts(conn, primary_chat_id)
+                out["recent_ignored_tg"] = _load_recent_ignored_tg(conn)
+            history_parts.append(
+                f"Tool get_preferences result:\n{json.dumps(out, ensure_ascii=False)}"
+            )
+            continue
+
+        if tool == "update_preferences":
+            try:
+                updated = set_user_settings(
+                    conn,
+                    chat_id,
+                    timezone=plan.get("timezone"),
+                    default_hour=int(plan["default_hour"]) if plan.get("default_hour") is not None else None,
+                    default_minute=int(plan["default_minute"]) if plan.get("default_minute") is not None else None,
+                )
+                settings = updated
+                tz_name = str(settings.get("timezone") or "Asia/Manila")
+                history_parts.append(
+                    f"Tool update_preferences result:\n{json.dumps(updated, ensure_ascii=False)}"
+                )
+            except Exception as exc:
+                history_parts.append(f"Tool update_preferences failed: {exc}")
+            continue
+
+        if tool == "allow_tg_account":
+            acct = str(plan.get("account") or "").strip()
+            history_parts.append(
+                "Tool allow_tg_account result:\n"
+                + _handle_allow_tg_cmd(conn, primary_chat_id, acct, is_owner)
+            )
+            continue
+
+        if tool == "remove_tg_account":
+            acct = str(plan.get("account") or "").strip()
+            history_parts.append(
+                "Tool remove_tg_account result:\n"
+                + _handle_remove_tg_cmd(conn, primary_chat_id, acct, is_owner)
+            )
+            continue
 
         # --- Pending task (clarification) tools ---
         if tool == "create_pending_task":
@@ -877,9 +1127,11 @@ def poll_telegram_commands_sync(
     env: dict[str, str], conn: sqlite3.Connection
 ) -> None:
     token = env.get("TELEGRAM_BOT_TOKEN", "").strip()
-    allowed_chat = env.get("TELEGRAM_CHAT_ID", "").strip()
-    if not token or not allowed_chat:
+    primary_chat = env.get("TELEGRAM_CHAT_ID", "").strip()
+    if not token or not primary_chat:
         return
+
+    ensure_primary_tg_account(conn, primary_chat)
 
     offset = int(get_state(conn, "tg_offset", "0") or "0")
     url = f"https://api.telegram.org/bot{token}/getUpdates?timeout=0"
@@ -901,51 +1153,184 @@ def poll_telegram_commands_sync(
         offset = max(offset, upd_id + 1)
 
         msg = upd.get("message") or {}
-        chat_id = str((msg.get("chat") or {}).get("id", ""))
-        if chat_id != allowed_chat:
+        chat = msg.get("chat") or {}
+        sender = msg.get("from") or {}
+        chat_id = str(chat.get("id", "")).strip()
+        chat_type = str(chat.get("type", "")).strip().lower()
+        from_username = str(sender.get("username") or chat.get("username") or "").strip()
+        sender_name = (
+            " ".join(
+                p
+                for p in [
+                    str(sender.get("first_name") or "").strip(),
+                    str(sender.get("last_name") or "").strip(),
+                ]
+                if p
+            )
+            or str(chat.get("title") or "").strip()
+        )
+        sender_tag = f"@{from_username.lower()}" if from_username else "-"
+
+        if not is_tg_sender_allowed(
+            conn,
+            primary_chat,
+            chat_id,
+            chat_type=chat_type,
+            username=from_username,
+        ):
+            if chat_id:
+                _record_ignored_tg(conn, chat_id, from_username, sender_name)
+                raw_preview = (
+                    msg.get("text")
+                    or msg.get("caption")
+                    or (
+                        "[photo]"
+                        if msg.get("photo")
+                        else "[voice]"
+                        if (msg.get("voice") or msg.get("audio"))
+                        else "[message]"
+                    )
+                )
+                log.info(
+                    "tg ignored chat=%s user=%s name=%r text=%r",
+                    chat_id,
+                    sender_tag,
+                    sender_name or "-",
+                    _log_preview(raw_preview),
+                )
             continue
+
+        is_owner = chat_id == primary_chat
+        role = "owner" if is_owner else "allowed"
 
         body = (msg.get("text") or "").strip()
         media_parts: list[dict] = []
         is_voice = False
         if msg.get("photo") or msg.get("voice") or msg.get("audio"):
+            session_id = _get_or_start_chat_session(chat_id, sender_tag, role)
             try:
                 body, media_parts, is_voice = extract_telegram_media(env, msg)
                 log.info(
-                    "tg media chat=%s voice=%s parts=%s",
+                    "tg media session=%s chat=%s voice=%s parts=%s",
+                    session_id,
                     chat_id,
                     is_voice,
                     len(media_parts),
                 )
             except Exception as exc:
                 log.warning("tg media download failed: %s", exc)
-                send_telegram(env, f"Could not read that attachment: {exc}")
+                send_telegram(
+                    env,
+                    f"Could not read that attachment: {exc}",
+                    chat_id=chat_id,
+                    session_id=session_id,
+                )
                 continue
-        if not body:
-            continue
+            if not body:
+                continue
+        else:
+            if not body:
+                continue
+            session_id = _get_or_start_chat_session(chat_id, sender_tag, role)
+
+        log.info(
+            "tg in session=%s chat=%s user=%s role=%s upd=%s text=%r",
+            session_id,
+            chat_id,
+            sender_tag,
+            role,
+            upd_id,
+            _log_preview(body),
+        )
         lower = body.lower()
 
         if lower in ("status", "/status"):
-            log.info("tg cmd chat=%s action=status", chat_id)
+            log.info("tg cmd session=%s chat=%s action=status", session_id, chat_id)
             alerts = check_endpoints_sync(env, conn)
             reply = "All endpoints OK." if not alerts else "Alerts:\n" + "\n".join(alerts)
-            send_telegram(env, reply)
+            send_telegram(env, reply, chat_id=chat_id, session_id=session_id)
             continue
 
         if lower in ("tasks", "/tasks", "activity", "/activity"):
-            log.info("tg cmd chat=%s action=tasks", chat_id)
-            send_telegram(env, format_tasks_status(conn, chat_id))
+            log.info("tg cmd session=%s chat=%s action=tasks", session_id, chat_id)
+            send_telegram(
+                env,
+                format_tasks_status(conn, chat_id, is_owner=is_owner),
+                chat_id=chat_id,
+                session_id=session_id,
+            )
             continue
 
         if lower in ("reminders", "/reminders"):
-            log.info("tg cmd chat=%s action=reminders", chat_id)
-            send_telegram(env, format_reminders_list(conn, chat_id))
+            log.info("tg cmd session=%s chat=%s action=reminders", session_id, chat_id)
+            send_telegram(
+                env,
+                format_reminders_list(conn, chat_id),
+                chat_id=chat_id,
+                session_id=session_id,
+            )
+            continue
+
+        if lower in (
+            "tgaccounts",
+            "/tgaccounts",
+            "allowedtg",
+            "/allowedtg",
+            "prefs",
+            "/prefs",
+            "preferences",
+            "/preferences",
+        ):
+            log.info("tg cmd session=%s chat=%s action=tg_accounts", session_id, chat_id)
+            reply = (
+                format_tg_accounts_status(conn, primary_chat)
+                if is_owner
+                else "Only the primary Telegram owner account can view allowed Telegram accounts."
+            )
+            send_telegram(env, reply, chat_id=chat_id, session_id=session_id)
+            continue
+
+        m_allow = re.fullmatch(
+            r"(?:/(?:allowtg|allow_tg|allow\s+tg)(?:\s+(.*))?|(?:allowtg|allow_tg)(?:\s+(.*))?|allow\s+tg(?:\s+(\S+))?)",
+            body,
+            flags=re.IGNORECASE,
+        )
+        if m_allow:
+            spec = (m_allow.group(1) or m_allow.group(2) or m_allow.group(3) or "").strip()
+            log.info("tg cmd session=%s chat=%s action=allow_tg spec=%r", session_id, chat_id, spec)
+            send_telegram(
+                env,
+                _handle_allow_tg_cmd(conn, primary_chat, spec, is_owner),
+                chat_id=chat_id,
+                session_id=session_id,
+            )
+            continue
+
+        m_remove = re.fullmatch(
+            r"(?:/(?:removetg|revoketg|disallowtg|deltg|remove_tg|revoke_tg|remove\s+tg|revoke\s+tg|disallow\s+tg|delete\s+tg)(?:\s+(.*))?|(?:removetg|revoketg|disallowtg|deltg|remove_tg|revoke_tg)(?:\s+(.*))?|(?:remove|revoke|disallow|delete)\s+tg(?:\s+(\S+))?)",
+            body,
+            flags=re.IGNORECASE,
+        )
+        if m_remove:
+            spec = (m_remove.group(1) or m_remove.group(2) or m_remove.group(3) or "").strip()
+            log.info("tg cmd session=%s chat=%s action=remove_tg spec=%r", session_id, chat_id, spec)
+            send_telegram(
+                env,
+                _handle_remove_tg_cmd(conn, primary_chat, spec, is_owner),
+                chat_id=chat_id,
+                session_id=session_id,
+            )
             continue
 
         m_ct = re.fullmatch(r"/?(?:canceltask|deltask|cancel task|delete task)\s+(.+)", lower)
         if m_ct:
-            log.info("tg cmd chat=%s action=cancel_task spec=%r", chat_id, m_ct.group(1))
-            send_telegram(env, _cancel_tasks_by_spec(conn, chat_id, m_ct.group(1)))
+            log.info("tg cmd session=%s chat=%s action=cancel_task spec=%r", session_id, chat_id, m_ct.group(1))
+            send_telegram(
+                env,
+                _cancel_tasks_by_spec(conn, chat_id, m_ct.group(1)),
+                chat_id=chat_id,
+                session_id=session_id,
+            )
             continue
 
         m_dr = re.fullmatch(
@@ -953,19 +1338,29 @@ def poll_telegram_commands_sync(
             lower,
         )
         if m_dr:
-            log.info("tg cmd chat=%s action=del_reminder spec=%r", chat_id, m_dr.group(1))
-            send_telegram(env, _delete_reminders_by_spec(conn, chat_id, m_dr.group(1)))
+            log.info("tg cmd session=%s chat=%s action=del_reminder spec=%r", session_id, chat_id, m_dr.group(1))
+            send_telegram(
+                env,
+                _delete_reminders_by_spec(conn, chat_id, m_dr.group(1)),
+                chat_id=chat_id,
+                session_id=session_id,
+            )
             continue
 
-        if lower in ("confirm", "/confirm", "yes") and get_state(conn, "pending_trash"):
-            log.info("tg cmd chat=%s action=confirm_trash", chat_id)
-            send_telegram(env, execute_pending_trash_sync(env, conn))
+        if is_owner and lower in ("confirm", "/confirm", "yes") and get_state(conn, "pending_trash"):
+            log.info("tg cmd session=%s chat=%s action=confirm_trash", session_id, chat_id)
+            send_telegram(
+                env,
+                execute_pending_trash_sync(env, conn),
+                chat_id=chat_id,
+                session_id=session_id,
+            )
             continue
 
-        if lower in ("cancel", "/cancel", "no") and get_state(conn, "pending_trash"):
-            log.info("tg cmd chat=%s action=cancel_trash", chat_id)
+        if is_owner and lower in ("cancel", "/cancel", "no") and get_state(conn, "pending_trash"):
+            log.info("tg cmd session=%s chat=%s action=cancel_trash", session_id, chat_id)
             set_state(conn, "pending_trash", "")
-            send_telegram(env, "Pending trash cancelled.")
+            send_telegram(env, "Pending trash cancelled.", chat_id=chat_id, session_id=session_id)
             continue
 
         if lower in ("confirm", "/confirm", "yes"):
@@ -973,8 +1368,13 @@ def poll_telegram_commands_sync(
                 t for t in get_open_tasks(conn, chat_id) if t.get("kind") == "confirmation"
             ]
             if conf_tasks:
-                log.info("tg cmd chat=%s action=confirm_task id=%s", chat_id, conf_tasks[-1]["id"])
-                send_telegram(env, _execute_confirmation_task(conn, chat_id, conf_tasks[-1]))
+                log.info("tg cmd session=%s chat=%s action=confirm_task id=%s", session_id, chat_id, conf_tasks[-1]["id"])
+                send_telegram(
+                    env,
+                    _execute_confirmation_task(conn, chat_id, conf_tasks[-1]),
+                    chat_id=chat_id,
+                    session_id=session_id,
+                )
                 continue
 
         if lower in ("cancel", "/cancel", "no"):
@@ -982,15 +1382,15 @@ def poll_telegram_commands_sync(
                 t for t in get_open_tasks(conn, chat_id) if t.get("kind") == "confirmation"
             ]
             if conf_tasks:
-                log.info("tg cmd chat=%s action=cancel_task id=%s", chat_id, conf_tasks[-1]["id"])
+                log.info("tg cmd session=%s chat=%s action=cancel_task id=%s", session_id, chat_id, conf_tasks[-1]["id"])
                 cancel_pending_task(conn, chat_id, int(conf_tasks[-1]["id"]))
-                send_telegram(env, "Pending action cancelled.")
+                send_telegram(env, "Pending action cancelled.", chat_id=chat_id, session_id=session_id)
                 continue
 
         _set_active_task(f"Handling: {body[:50]}")
         try:
             reply = _handle_with_tools(
-                env, conn, body, chat_id, media_parts=media_parts
+                env, conn, body, chat_id, media_parts=media_parts, session_id=session_id
             )
         finally:
             _set_active_task("")
@@ -998,11 +1398,15 @@ def poll_telegram_commands_sync(
             try:
                 spoken = summarize_for_voice(env, reply)
                 ogg = synthesize_speech_ogg(env, spoken)
-                send_telegram_voice(env, ogg)
+                send_telegram_voice(env, ogg, chat_id=chat_id, session_id=session_id)
             except Exception as exc:
                 log.warning("voice reply failed: %s", exc)
-        send_telegram(env, reply)
-        set_state(conn, "last_context", f"User: {body}\nBot: {reply[:3500]}")
+        send_telegram(env, reply, chat_id=chat_id, session_id=session_id)
+        set_state(
+            conn,
+            _last_context_key(primary_chat, chat_id),
+            f"User: {body}\nBot: {reply[:3500]}",
+        )
 
     if offset:
         set_state(conn, "tg_offset", str(offset))

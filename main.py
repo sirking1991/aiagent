@@ -7,6 +7,7 @@ from config import BASE_DIR, DB_PATH, load_env, log
 from db import connect_db, get_state, init_db, set_state
 from gmail_client import summarize_unread_sync
 from llm import call_llm
+from memory_store import ensure_primary_tg_account
 from monitor import check_endpoints_sync
 from reminders import (
     advance_after_due_sent,
@@ -39,7 +40,8 @@ def _process_due_reminders_sync(env: dict[str, str], conn) -> int:
     sent = 0
     for alert_kind, reminder in due_items:
         msg = format_due_notification(alert_kind, reminder)
-        send_telegram(env, msg)
+        target_chat = str(reminder.get("user_id") or "").strip() or None
+        send_telegram(env, msg, chat_id=target_chat)
         if alert_kind == "lead":
             mark_lead_sent(conn, int(reminder["id"]))
         else:
@@ -101,6 +103,7 @@ async def agent_loop() -> None:
 
     conn = connect_db(DB_PATH)
     init_db(conn)
+    ensure_primary_tg_account(conn, env.get("TELEGRAM_CHAT_ID", "").strip())
     tg_task = asyncio.create_task(telegram_loop(env, conn))
     reminder_task = asyncio.create_task(reminder_loop(env, conn))
 
