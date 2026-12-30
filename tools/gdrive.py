@@ -135,7 +135,7 @@ def list_drive_files(
     q_parts = ["trashed = false", "mimeType != 'application/vnd.google-apps.folder'"]
     clean_q = (query or "").strip().replace("'", "\\'")
     if clean_q:
-        q_parts.append(f"name contains '{clean_q}'")
+        q_parts.append(f"(name contains '{clean_q}' or fullText contains '{clean_q}')")
     params = urllib.parse.urlencode(
         {
             "q": " and ".join(q_parts),
@@ -146,3 +146,52 @@ def list_drive_files(
     )
     data = _drive_json("GET", f"{DRIVE_FILES_URL}?{params}", token)
     return list(data.get("files") or [])
+
+
+def read_drive_file(
+    env: dict[str, str], file_id: str, max_chars: int = 4000
+) -> str:
+    clean_id = (file_id or "").strip()
+    if not clean_id:
+        raise ValueError("Missing Drive file_id")
+    token = get_access_token(env)
+    meta = _drive_json(
+        "GET",
+        f"{DRIVE_FILES_URL}/{urllib.parse.quote(clean_id, safe='')}?fields=id,name,mimeType,webViewLink,modifiedTime",
+        token,
+    )
+    name = str(meta.get("name", clean_id))
+    mime = str(meta.get("mimeType", ""))
+    link = str(meta.get("webViewLink", ""))
+    mod = str(meta.get("modifiedTime", ""))[:10]
+
+    export_mime = None
+    if mime == "application/vnd.google-apps.document":
+        export_mime = "text/plain"
+    elif mime == "application/vnd.google-apps.spreadsheet":
+        export_mime = "text/csv"
+    elif mime == "application/vnd.google-apps.presentation":
+        export_mime = "text/plain"
+
+    text_content = ""
+    if export_mime:
+        url = (
+            f"{DRIVE_FILES_URL}/{urllib.parse.quote(clean_id, safe='')}/export"
+            f"?mimeType={urllib.parse.quote(export_mime, safe='')}"
+        )
+        req = urllib.request.Request(url, headers={"Authorization": f"Bearer {token}"})
+        with urllib.request.urlopen(req, timeout=25) as resp:
+            text_content = resp.read().decode("utf-8", errors="replace")
+    elif mime.startswith("text/") or mime in ("application/json", "application/csv"):
+        url = f"{DRIVE_FILES_URL}/{urllib.parse.quote(clean_id, safe='')}?alt=media"
+        req = urllib.request.Request(url, headers={"Authorization": f"Bearer {token}"})
+        with urllib.request.urlopen(req, timeout=25) as resp:
+            text_content = resp.read().decode("utf-8", errors="replace")
+    else:
+        return (
+            f"Name: {name}\nModified: {mod}\nType: {mime}\nURL: {link}\n"
+            "(Binary file — open the link above to view it.)"
+        )
+
+    snippet = text_content.strip()[:max_chars]
+    return f"Name: {name}\nModified: {mod}\nURL: {link}\n\nContent:\n{snippet}"

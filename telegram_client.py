@@ -63,7 +63,7 @@ from self_update import (
     pull_and_verify_main,
     read_source_file,
 )
-from tools.gdrive import list_drive_files, save_to_drive
+from tools.gdrive import list_drive_files, read_drive_file, save_to_drive
 from tools.research import search_places_sync
 
 
@@ -740,6 +740,7 @@ def _handle_with_tools(
                 return f"Could not save to Google Drive: {exc}"
 
         if tool == "list_drive_files":
+            _progress("Searching Google Drive...")
             q = str(plan.get("query") or "").strip()
             limit = int(plan.get("limit") or 10)
             try:
@@ -747,10 +748,23 @@ def _handle_with_tools(
                 if not files:
                     history_parts.append("Tool list_drive_files result: No matching files found.")
                 else:
-                    lines = [f"- {f['name']} | {f.get('webViewLink', '')}" for f in files]
+                    lines = [
+                        f"- id={f['id']} | {f['name']} (modified {str(f.get('modifiedTime', ''))[:10]}) | {f.get('webViewLink', '')}"
+                        for f in files
+                    ]
                     history_parts.append("Tool list_drive_files result:\n" + "\n".join(lines))
             except Exception as exc:
                 history_parts.append(f"Tool list_drive_files failed: {exc}")
+            continue
+
+        if tool == "read_drive_file":
+            fid = str(plan.get("file_id") or "").strip()
+            _progress("Reading Drive file...")
+            try:
+                res = read_drive_file(env, fid)
+                history_parts.append(f"Tool read_drive_file({fid!r}) result:\n{res}")
+            except Exception as exc:
+                history_parts.append(f"Tool read_drive_file({fid!r}) failed: {exc}")
             continue
 
         # --- Self-update (branch mode + pull updates) ---
