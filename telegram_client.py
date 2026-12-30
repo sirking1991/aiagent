@@ -63,6 +63,7 @@ from self_update import (
     pull_and_verify_main,
     read_source_file,
 )
+from tools.gdrive import list_drive_files, save_to_drive
 from tools.research import search_places_sync
 
 
@@ -717,6 +718,41 @@ def _handle_with_tools(
             history_parts.append(f"Tool search_places(query={q!r}) result:\n{res}")
             continue
 
+        # --- Google Drive ---
+        if tool == "save_to_drive":
+            title = str(plan.get("title") or "AI Agent Note").strip()
+            content = str(plan.get("content") or "").strip()
+            fmt = str(plan.get("format") or "doc").strip()
+            if not content:
+                history_parts.append("Tool save_to_drive failed: content is empty.")
+                continue
+            _progress(f"Saving '{title[:40]}' to Google Drive...")
+            try:
+                res = save_to_drive(env, title=title, content=content, fmt=fmt)
+                log.info("drive saved name=%r fmt=%s", res.get("name"), res.get("format"))
+                return (
+                    f"Saved to Google Drive ({res['format']} in '{res['folder']}'):\n"
+                    f"{res['name']}\n"
+                    f"{res['url']}"
+                )
+            except Exception as exc:
+                log.warning("drive save failed: %s", exc)
+                return f"Could not save to Google Drive: {exc}"
+
+        if tool == "list_drive_files":
+            q = str(plan.get("query") or "").strip()
+            limit = int(plan.get("limit") or 10)
+            try:
+                files = list_drive_files(env, query=q, limit=limit)
+                if not files:
+                    history_parts.append("Tool list_drive_files result: No matching files found.")
+                else:
+                    lines = [f"- {f['name']} | {f.get('webViewLink', '')}" for f in files]
+                    history_parts.append("Tool list_drive_files result:\n" + "\n".join(lines))
+            except Exception as exc:
+                history_parts.append(f"Tool list_drive_files failed: {exc}")
+            continue
+
         # --- Self-update (branch mode + pull updates) ---
         if tool == "list_source_files":
             _progress("Inspecting codebase...")
@@ -921,7 +957,7 @@ def poll_telegram_commands_sync(
             except Exception as exc:
                 log.warning("voice reply failed: %s", exc)
         send_telegram(env, reply)
-        set_state(conn, "last_context", f"User: {body}\nBot: {reply[:400]}")
+        set_state(conn, "last_context", f"User: {body}\nBot: {reply[:3500]}")
 
     if offset:
         set_state(conn, "tg_offset", str(offset))
